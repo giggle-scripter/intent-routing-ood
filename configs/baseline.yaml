@@ -1,0 +1,21 @@
+dataset:
+  name: clinc/clinc_oos
+  config: plus
+
+tfidf:
+  lowercase: true
+  ngram_min: 1
+  ngram_max: 2
+  min_df: 2
+  max_features: 50000
+  sublinear_tf: true
+
+classifier:
+  type: logistic_regression
+  max_iter: 2000
+
+ood:
+  score: max_probability
+  threshold_selection: validation_f1
+
+random_seed: 42
