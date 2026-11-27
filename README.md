@@ -7,8 +7,13 @@ outside the supported intents as out-of-distribution (OOD).
 
 ## Dataset
 
-The planned dataset is CLINC150 (`clinc/clinc_oos`). The intent classifier will train on known
-intents. Out-of-scope (OOS) examples will be kept separate for OOD validation and evaluation.
+The shared loader uses CLINC150 (`clinc/clinc_oos`) with the `plus` configuration.
+It preserves the original splits and exposes known-intent and out-of-scope (OOS) subsets.
+The intent classifier will train on known intents, with OOS examples available for separate
+OOD validation and evaluation.
+
+Run `python -m src.data` from the project root to load and validate the dataset.
+See [dataset documentation](data/README.md) for usage, counts, and label mappings.
 
 ## Planned Models
 
@@ -51,14 +56,13 @@ If the Windows launcher cannot find your pyenv-win installation, check that
 
 ## Current Status
 
-Project structure initialized.
+Project structure initialized. The CLINC150 data loader and its validation tests are implemented.
 
 ## Next Steps
 
-1. Implement the CLINC150 data pipeline.
-2. Perform lightweight EDA.
-3. Implement the TF-IDF + Logistic Regression baseline.
-4. Add confidence-based OOD detection.
-5. Fine-tune DistilBERT.
-6. Compare models and perform error analysis.
-7. Integrate the inference and demo flow.
+1. Perform lightweight EDA.
+2. Implement the TF-IDF + Logistic Regression baseline.
+3. Add confidence-based OOD detection.
+4. Fine-tune DistilBERT.
+5. Compare models and perform error analysis.
+6. Integrate the inference and demo flow.
