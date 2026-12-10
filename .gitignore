@@ -31,6 +31,7 @@ data/processed/*
 # Model artifacts
 artifacts/models/*
 !artifacts/models/.gitkeep
+artifacts/results/baseline_val_predictions.csv
 
 *.pt
 *.pth
