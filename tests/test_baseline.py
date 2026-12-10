@@ -1,6 +1,4 @@
 import json
-from pathlib import Path
-from typing import Any
 
 import joblib
 import numpy as np
@@ -9,7 +7,6 @@ import pytest
 from sklearn.pipeline import Pipeline
 
 from src import train_baseline as baseline
-from src.data import LabelMetadata, PreparedDataset
 
 _PREDICTION_COLUMNS = [
     "split",
@@ -25,7 +22,7 @@ _PREDICTION_COLUMNS = [
 
 
 @pytest.fixture
-def config() -> dict[str, Any]:
+def config():
     return {
         "tfidf": {
             "lowercase": True,
@@ -45,8 +42,8 @@ def config() -> dict[str, Any]:
 
 
 @pytest.fixture
-def prepared_data() -> PreparedDataset:
-    metadata: LabelMetadata = {
+def prepared_data():
+    metadata = {
         "label_id_to_name": {0: "balance", 1: "oos", 2: "store_hours"},
         "label_name_to_id": {"balance": 0, "oos": 1, "store_hours": 2},
         "oos_label_id": 1,
@@ -93,7 +90,7 @@ def prepared_data() -> PreparedDataset:
     }
 
 
-def test_pipeline_uses_configured_parameters() -> None:
+def test_pipeline_uses_configured_parameters():
     config = baseline.load_config()
     pipeline = baseline.build_pipeline(config)
     vectorizer = pipeline.named_steps["tfidf"]
@@ -116,115 +113,112 @@ def test_pipeline_uses_configured_parameters() -> None:
 
 
 def test_pipeline_fits_and_predicts_on_synthetic_data(
-    prepared_data: PreparedDataset, config: dict[str, Any]
-) -> None:
-    pipeline, training_time = baseline.train_baseline(prepared_data, config)
-    predictions = pipeline.predict(["account balance please", "store opening hours"])
+    prepared_data, config
+):
+    pipeline, train_time = baseline.train_baseline(prepared_data, config)
+    preds = pipeline.predict(["account balance please", "store opening hours"])
 
     assert isinstance(pipeline, Pipeline)
-    assert predictions.tolist() == [0, 2]
-    assert training_time >= 0
+    assert preds.tolist() == [0, 2]
+    assert train_time >= 0
 
 
 def test_predict_proba_has_one_column_per_class(
-    prepared_data: PreparedDataset, config: dict[str, Any]
-) -> None:
+    prepared_data, config
+):
     pipeline, _ = baseline.train_baseline(prepared_data, config)
-    probabilities = pipeline.predict_proba(["account balance", "store hours"])
+    probs = pipeline.predict_proba(["account balance", "store hours"])
 
-    assert probabilities.shape == (2, len(pipeline.named_steps["classifier"].classes_))
-    assert probabilities.shape[1] == 2
+    assert probs.shape == (2, len(pipeline.named_steps["classifier"].classes_))
+    assert probs.shape[1] == 2
 
 
 def test_predict_proba_rows_sum_to_one(
-    prepared_data: PreparedDataset, config: dict[str, Any]
-) -> None:
+    prepared_data, config
+):
     pipeline, _ = baseline.train_baseline(prepared_data, config)
-    probabilities = pipeline.predict_proba(
+    probs = pipeline.predict_proba(
         ["account balance", "store hours", "another request"]
     )
 
-    np.testing.assert_allclose(probabilities.sum(axis=1), np.ones(3), atol=1e-12)
+    np.testing.assert_allclose(probs.sum(axis=1), np.ones(3), atol=1e-12)
 
 
 def test_probability_columns_follow_classifier_class_order(
-    prepared_data: PreparedDataset, config: dict[str, Any]
-) -> None:
+    prepared_data, config
+):
     pipeline, _ = baseline.train_baseline(prepared_data, config)
     texts = ["account balance", "store hours"]
-    classifier = pipeline.named_steps["classifier"]
-    probabilities = pipeline.predict_proba(texts)
-    predicted_from_columns = classifier.classes_[np.argmax(probabilities, axis=1)]
+    clf = pipeline.named_steps["classifier"]
+    probs = pipeline.predict_proba(texts)
+    preds_from_probs = clf.classes_[np.argmax(probs, axis=1)]
 
-    assert classifier.classes_.tolist() == [0, 2]
-    assert predicted_from_columns.tolist() == pipeline.predict(texts).tolist()
+    assert clf.classes_.tolist() == [0, 2]
+    assert preds_from_probs.tolist() == pipeline.predict(texts).tolist()
 
 
 def test_training_excludes_oos_from_classifier_and_vocabulary(
-    prepared_data: PreparedDataset, config: dict[str, Any]
-) -> None:
+    prepared_data, config
+):
     pipeline, _ = baseline.train_baseline(prepared_data, config)
-    classifier = pipeline.named_steps["classifier"]
-    vocabulary = pipeline.named_steps["tfidf"].vocabulary_
+    clf = pipeline.named_steps["classifier"]
+    vocab = pipeline.named_steps["tfidf"].vocabulary_
 
-    assert classifier.classes_.tolist() == [0, 2]
-    assert "onlytoken" not in vocabulary
-    assert "xylophone" not in vocabulary
+    assert clf.classes_.tolist() == [0, 2]
+    assert "onlytoken" not in vocab
+    assert "xylophone" not in vocab
 
 
 def test_saved_and_loaded_model_has_equivalent_predictions(
-    prepared_data: PreparedDataset,
-    config: dict[str, Any],
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    pipeline, training_time = baseline.train_baseline(prepared_data, config)
+    prepared_data, config, monkeypatch, tmp_path
+):
+    pipeline, train_time = baseline.train_baseline(prepared_data, config)
     model_path = tmp_path / "models" / "baseline.joblib"
     results_dir = tmp_path / "results"
     monkeypatch.setattr(baseline, "_PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(baseline, "_MODEL_PATH", model_path)
     monkeypatch.setattr(baseline, "_RESULTS_DIR", results_dir)
 
-    baseline.save_results(pipeline, prepared_data, config, training_time)
-    loaded_pipeline = joblib.load(model_path)
+    baseline.save_results(pipeline, prepared_data, config, train_time)
+    loaded = joblib.load(model_path)
     texts = ["account balance please", "store opening hours"]
 
-    assert loaded_pipeline.predict(texts).tolist() == pipeline.predict(texts).tolist()
+    assert loaded.predict(texts).tolist() == pipeline.predict(texts).tolist()
     np.testing.assert_allclose(
-        loaded_pipeline.predict_proba(texts), pipeline.predict_proba(texts)
+        loaded.predict_proba(texts), pipeline.predict_proba(texts)
     )
     assert json.loads((results_dir / "baseline_metrics.json").read_text())
     assert json.loads((results_dir / "baseline_metadata.json").read_text())
 
 
 def test_validation_predictions_have_expected_schema(
-    prepared_data: PreparedDataset, config: dict[str, Any]
-) -> None:
+    prepared_data, config
+):
     pipeline, _ = baseline.train_baseline(prepared_data, config)
     validation = prepared_data["splits"]["validation"]
-    predictions = baseline.build_validation_predictions(
+    preds = baseline.build_validation_predictions(
         pipeline, validation, prepared_data["metadata"]
     )
 
-    assert predictions.columns.tolist() == _PREDICTION_COLUMNS
-    assert predictions["split"].eq("validation").all()
-    assert predictions["sample_id"].tolist() == [0, 1, 2]
-    assert predictions["text"].tolist() == validation["text"].tolist()
-    assert predictions["true_label"].tolist() == validation["label"].tolist()
-    assert predictions["is_ood"].tolist() == [False, False, True]
-    assert predictions["predicted_label"].isin([0, 2]).all()
-    assert predictions["confidence"].between(0, 1).all()
+    assert preds.columns.tolist() == _PREDICTION_COLUMNS
+    assert preds["split"].eq("validation").all()
+    assert preds["sample_id"].tolist() == [0, 1, 2]
+    assert preds["text"].tolist() == validation["text"].tolist()
+    assert preds["true_label"].tolist() == validation["label"].tolist()
+    assert preds["is_ood"].tolist() == [False, False, True]
+    assert preds["predicted_label"].isin([0, 2]).all()
+    assert preds["confidence"].between(0, 1).all()
 
 
-def test_classification_metrics_are_computed_correctly() -> None:
+def test_classification_metrics_are_computed_correctly():
     class FixedPredictions:
-        def predict(self, texts: pd.Series) -> np.ndarray:
+        def predict(self, texts):
             return np.array([0, 2, 2, 2])
 
     frame = pd.DataFrame(
         {"text": ["a", "b", "c", "d"], "label": [0, 0, 2, 2]}
     )
-    metrics = baseline.evaluate_classifier(FixedPredictions(), frame)  # type: ignore[arg-type]
+    metrics = baseline.evaluate_classifier(FixedPredictions(), frame)
 
     assert metrics["n_samples"] == 4
     assert metrics["accuracy"] == pytest.approx(0.75)

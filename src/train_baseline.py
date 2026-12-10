@@ -1,10 +1,9 @@
-"""Train and evaluate the TF-IDF + Logistic Regression baseline."""
+# baseline training and evaluation
 
 import json
 import platform
 import time
 from pathlib import Path
-from typing import Any
 
 import joblib
 import numpy as np
@@ -16,7 +15,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, f1_score
 from sklearn.pipeline import Pipeline
 
-from src.data import LabelMetadata, PreparedDataset, get_known_split, load_clinc150
+from src.data import get_known_split, load_clinc150
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_CONFIG_PATH = _PROJECT_ROOT / "configs" / "baseline.yaml"
@@ -24,8 +23,8 @@ _MODEL_PATH = _PROJECT_ROOT / "artifacts" / "models" / "baseline.joblib"
 _RESULTS_DIR = _PROJECT_ROOT / "artifacts" / "results"
 
 
-def load_config(config_path: str | Path = _DEFAULT_CONFIG_PATH) -> dict[str, Any]:
-    """Load experiment settings from YAML."""
+def load_config(config_path=_DEFAULT_CONFIG_PATH):
+    # load yaml config
     with Path(config_path).open(encoding="utf-8") as config_file:
         config = yaml.safe_load(config_file)
     if not isinstance(config, dict):
@@ -33,46 +32,44 @@ def load_config(config_path: str | Path = _DEFAULT_CONFIG_PATH) -> dict[str, Any
     return config
 
 
-def build_pipeline(config: dict[str, Any]) -> Pipeline:
-    """Create the configured text-vectorization and intent-classification pipeline."""
-    tfidf_config = config["tfidf"]
-    classifier_config = config["classifier"]
-    if classifier_config.get("type") != "logistic_regression":
+def build_pipeline(config):
+    # build the configured tfidf and logistic regression steps
+    tfidf = config["tfidf"]
+    clf_config = config["classifier"]
+    if clf_config.get("type") != "logistic_regression":
         raise ValueError("classifier.type must be 'logistic_regression'")
 
     vectorizer = TfidfVectorizer(
-        lowercase=tfidf_config["lowercase"],
-        ngram_range=(tfidf_config["ngram_min"], tfidf_config["ngram_max"]),
-        min_df=tfidf_config["min_df"],
-        max_features=tfidf_config["max_features"],
-        sublinear_tf=tfidf_config["sublinear_tf"],
+        lowercase=tfidf["lowercase"],
+        ngram_range=(tfidf["ngram_min"], tfidf["ngram_max"]),
+        min_df=tfidf["min_df"],
+        max_features=tfidf["max_features"],
+        sublinear_tf=tfidf["sublinear_tf"],
     )
-    classifier = LogisticRegression(
-        max_iter=classifier_config["max_iter"],
-        solver=classifier_config["solver"],
+    clf = LogisticRegression(
+        max_iter=clf_config["max_iter"],
+        solver=clf_config["solver"],
         random_state=config["random_seed"],
     )
-    return Pipeline([("tfidf", vectorizer), ("classifier", classifier)])
+    return Pipeline([("tfidf", vectorizer), ("classifier", clf)])
 
 
-def evaluate_classifier(pipeline: Pipeline, frame: pd.DataFrame) -> dict[str, float | int]:
-    """Evaluate known-intent classification using original label IDs."""
-    predictions = pipeline.predict(frame["text"])
+def evaluate_classifier(pipeline, frame):
+    # score known intents with their original label ids
+    preds = pipeline.predict(frame["text"])
     return {
         "n_samples": int(len(frame)),
-        "accuracy": float(accuracy_score(frame["label"], predictions)),
-        "macro_f1": float(f1_score(frame["label"], predictions, average="macro")),
+        "accuracy": float(accuracy_score(frame["label"], preds)),
+        "macro_f1": float(f1_score(frame["label"], preds, average="macro")),
     }
 
 
-def build_validation_predictions(
-    pipeline: Pipeline, validation: pd.DataFrame, metadata: LabelMetadata
-) -> pd.DataFrame:
-    """Create the M3-compatible validation output for known and OOS examples."""
-    classifier = pipeline.named_steps["classifier"]
-    probabilities = pipeline.predict_proba(validation["text"])
-    predicted_labels = classifier.classes_[np.argmax(probabilities, axis=1)]
-    label_id_to_name = metadata["label_id_to_name"]
+def build_validation_predictions(pipeline, validation, metadata):
+    # map probability columns back to original label ids
+    clf = pipeline.named_steps["classifier"]
+    probs = pipeline.predict_proba(validation["text"])
+    preds = clf.classes_[np.argmax(probs, axis=1)]
+    id_to_name = metadata["label_id_to_name"]
 
     return pd.DataFrame(
         {
@@ -82,41 +79,34 @@ def build_validation_predictions(
             "true_label": validation["label"].to_numpy(),
             "true_label_name": validation["label_name"].to_numpy(),
             "is_ood": validation["is_ood"].to_numpy(),
-            "predicted_label": predicted_labels,
-            "predicted_label_name": pd.Series(predicted_labels).map(label_id_to_name).to_numpy(),
-            "confidence": np.max(probabilities, axis=1),
+            "predicted_label": preds,
+            "predicted_label_name": pd.Series(preds).map(id_to_name).to_numpy(),
+            "confidence": np.max(probs, axis=1),
         }
     )
 
 
-def train_baseline(
-    data: PreparedDataset, config: dict[str, Any]
-) -> tuple[Pipeline, float]:
-    """Fit the pipeline exclusively on known-intent training examples."""
+def train_baseline(data, config):
+    # fit on known intents only
     train_known = get_known_split(data, "train")
     pipeline = build_pipeline(config)
-    started_at = time.perf_counter()
+    start_time = time.perf_counter()
     pipeline.fit(train_known["text"], train_known["label"])
-    return pipeline, time.perf_counter() - started_at
+    return pipeline, time.perf_counter() - start_time
 
 
-def save_results(
-    pipeline: Pipeline,
-    data: PreparedDataset,
-    config: dict[str, Any],
-    training_time_seconds: float,
-) -> None:
-    """Persist the fitted model and compact experiment artifacts."""
+def save_results(pipeline, data, config, training_time_seconds):
+    # save model and experiment results
     _MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
     _RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
-    validation_known = get_known_split(data, "validation")
+    val_known = get_known_split(data, "validation")
     test_known = get_known_split(data, "test")
     metrics = {
-        "validation": evaluate_classifier(pipeline, validation_known),
+        "validation": evaluate_classifier(pipeline, val_known),
         "test": evaluate_classifier(pipeline, test_known),
     }
-    validation_predictions = build_validation_predictions(
+    val_preds = build_validation_predictions(
         pipeline, data["splits"]["validation"], data["metadata"]
     )
 
@@ -124,11 +114,9 @@ def save_results(
     with (_RESULTS_DIR / "baseline_metrics.json").open("w", encoding="utf-8") as output_file:
         json.dump(metrics, output_file, indent=2)
         output_file.write("\n")
-    validation_predictions.to_csv(
-        _RESULTS_DIR / "baseline_val_predictions.csv", index=False
-    )
+    val_preds.to_csv(_RESULTS_DIR / "baseline_val_predictions.csv", index=False)
 
-    classifier = pipeline.named_steps["classifier"]
+    clf = pipeline.named_steps["classifier"]
     metadata = {
         "dataset": {
             "name": data["dataset_name"],
@@ -141,8 +129,8 @@ def save_results(
             **config["classifier"],
             "random_state": config["random_seed"],
         },
-        "classifier_parameters_used": classifier.get_params(deep=False),
-        "class_order": classifier.classes_.tolist(),
+        "classifier_parameters_used": clf.get_params(deep=False),
+        "class_order": clf.classes_.tolist(),
         "versions": {
             "python": platform.python_version(),
             "scikit_learn": sklearn.__version__,
@@ -159,12 +147,12 @@ def save_results(
         output_file.write("\n")
 
 
-def main() -> None:
-    """Train the baseline and write its model and experiment results."""
+def main():
+    # train and save the baseline
     config = load_config()
     data = load_clinc150()
-    pipeline, training_time_seconds = train_baseline(data, config)
-    save_results(pipeline, data, config, training_time_seconds)
+    pipeline, train_time = train_baseline(data, config)
+    save_results(pipeline, data, config, train_time)
 
     metrics_path = _RESULTS_DIR / "baseline_metrics.json"
     with metrics_path.open(encoding="utf-8") as metrics_file:

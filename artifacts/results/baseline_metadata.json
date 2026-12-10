@@ -194,7 +194,7 @@
     "python": "3.13.5",
     "scikit_learn": "1.10.0"
   },
-  "training_time_seconds": 3.4973337911069393,
+  "training_time_seconds": 4.005325417034328,
   "n_train_samples": 15000,
   "model_path": "artifacts/models/baseline.joblib",
   "validation_predictions_path": "artifacts/results/baseline_val_predictions.csv"
