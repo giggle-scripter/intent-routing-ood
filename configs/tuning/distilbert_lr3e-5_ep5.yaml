@@ -1,0 +1,26 @@
+model:
+  name: distilbert/distilbert-base-uncased
+  num_labels: 150
+tokenizer:
+  max_length: 64
+  truncation: true
+  padding: dynamic
+training:
+  num_train_epochs: 5
+  learning_rate: 0.00003
+  train_batch_size: 16
+  eval_batch_size: 32
+  gradient_accumulation_steps: 1
+  weight_decay: 0.01
+  warmup_ratio: 0.1
+  optimizer: adamw_torch
+  scheduler: linear
+  max_grad_norm: 1.0
+  selection_metric: macro_f1
+  greater_is_better: true
+  fp16: auto            # true on CUDA, false on CPU
+random_seed: 42
+output:
+  model_dir: artifacts/models/tuning/distilbert_lr3e-5_ep5
+  checkpoint_dir: artifacts/models/tuning/distilbert_lr3e-5_ep5_checkpoints
+  results_dir: artifacts/results/tuning/distilbert_lr3e-5_ep5

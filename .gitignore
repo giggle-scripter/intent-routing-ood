@@ -57,3 +57,5 @@ Thumbs.db
 artifacts/smoke/
 artifacts/results/distilbert_*_predictions.csv
 artifacts/results/distilbert_*_outputs.npz
+artifacts/results/tuning/**/*_predictions.csv
+artifacts/results/tuning/**/*_outputs.npz
