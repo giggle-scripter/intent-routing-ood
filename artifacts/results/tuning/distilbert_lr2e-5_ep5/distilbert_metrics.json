@@ -1,0 +1,16 @@
+{
+  "model": "distilbert",
+  "smoke": false,
+  "validation": {
+    "n_samples": 3000,
+    "accuracy": 0.959,
+    "macro_f1": 0.9588213911558688,
+    "macro_precision": 0.9628362326674884,
+    "macro_recall": 0.9590000000000002,
+    "weighted_f1": 0.958821391155869,
+    "eval_loss": 0.20274235308170319
+  },
+  "test": {
+    "status": "not_evaluated"
+  }
+}

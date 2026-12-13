@@ -6,8 +6,8 @@ tokenizer:
   truncation: true
   padding: dynamic
 training:
-  num_train_epochs: 3
-  learning_rate: 0.00002
+  num_train_epochs: 5
+  learning_rate: 0.00003
   train_batch_size: 16
   eval_batch_size: 32
   gradient_accumulation_steps: 1
