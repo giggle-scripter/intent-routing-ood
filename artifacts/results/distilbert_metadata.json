@@ -468,8 +468,8 @@
   "random_seed": 42,
   "training_args": {
     "output_dir": "artifacts\\models\\distilbert_checkpoints",
-    "num_train_epochs": 3,
-    "learning_rate": 2e-05,
+    "num_train_epochs": 5,
+    "learning_rate": 3e-05,
     "per_device_train_batch_size": 16,
     "per_device_eval_batch_size": 32,
     "gradient_accumulation_steps": 1,
@@ -525,9 +525,9 @@
       "share_truncated": 0.0
     }
   },
-  "best_epoch": 3.0,
-  "best_metric": 0.9399608655347261,
-  "best_checkpoint_path": "artifacts\\models\\distilbert_checkpoints\\checkpoint-2814",
+  "best_epoch": 5.0,
+  "best_metric": 0.9618186128273002,
+  "best_checkpoint_path": "artifacts\\models\\distilbert_checkpoints\\checkpoint-4690",
   "selection_metric": "macro_f1",
   "n_train": 15000,
   "n_val": 3000,
@@ -540,10 +540,10 @@
   "device": "cuda",
   "device_name": "NVIDIA GeForce RTX 4060 Ti",
   "effective_batch_size": 16,
-  "training_time_seconds": 164.559,
-  "git_commit": "81aa011ee72de0747a02f90029f4062c52d79c7e",
+  "training_time_seconds": 271.438,
+  "git_commit": "5aebd5b564755652bc73ced3a1fe3fa6537f781e",
   "weights_file": "model.safetensors",
-  "weights_sha256": "20179ed29b34e8eaa64fbbd573177f9ceafdad9ba03629f3d95812b27f69fb4a",
+  "weights_sha256": "47d80cbe52b579631ff19b3ceceed1cb1f07126b679c3c0d4baaae6dd9ddbe3f",
   "smoke": false,
   "smoke_size": null
 }

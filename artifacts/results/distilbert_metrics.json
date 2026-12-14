@@ -3,12 +3,12 @@
   "smoke": false,
   "validation": {
     "n_samples": 3000,
-    "accuracy": 0.9406666666666667,
-    "macro_f1": 0.9399608655347261,
-    "macro_precision": 0.9463918332612172,
-    "macro_recall": 0.9406666666666669,
-    "weighted_f1": 0.9399608655347264,
-    "eval_loss": 0.49742692708969116
+    "accuracy": 0.962,
+    "macro_f1": 0.9618186128273002,
+    "macro_precision": 0.9650319226921058,
+    "macro_recall": 0.9620000000000001,
+    "weighted_f1": 0.9618186128273002,
+    "eval_loss": 0.18536794185638428
   },
   "test": {
     "status": "not_evaluated"

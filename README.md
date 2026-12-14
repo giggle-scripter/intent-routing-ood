@@ -63,7 +63,7 @@ Fine-tune DistilBERT (`distilbert/distilbert-base-uncased`) on the 150 known CLI
 .\.venv\Scripts\python.exe -m src.train_transformer --mode export --model-dir artifacts/models/distilbert --split validation --results-dir artifacts/results
 ```
 
-Validation result (known intents, `n = 3,000`, best epoch 3): **accuracy `0.9407`**, **macro F1 `0.9400`**.
+Validation result (known intents, `n = 3,000`, `lr = 3e-5`, best epoch 5): **accuracy `0.9620`**, **macro F1 `0.9618`**.
 See [DistilBERT documentation](docs/distilbert.md) for deep-learning setup, inference usage, label-mapping rules, output contract, error analysis, and test-export guardrails.
 
 ## Current Status

@@ -56,8 +56,8 @@ Optional 1-epoch smoke test (writes to `artifacts/smoke/distilbert/` without tou
 | `tokenizer` | `max_length` | `64` | Maximum token sequence length |
 | `tokenizer` | `truncation` | `true` | Truncate sequences exceeding `max_length` |
 | `tokenizer` | `padding` | `dynamic` | Batch-level dynamic padding via `DataCollatorWithPadding` |
-| `training` | `num_train_epochs` | `3` | Fine-tuning epochs on known train split |
-| `training` | `learning_rate` | `2e-5` | Peak learning rate |
+| `training` | `num_train_epochs` | `5` | Fine-tuning epochs on known train split (tuned from `3`) |
+| `training` | `learning_rate` | `3e-5` | Peak learning rate (tuned from `2e-5`) |
 | `training` | `train_batch_size` | `16` | Per-device training batch size |
 | `training` | `eval_batch_size` | `32` | Per-device evaluation and post-train export batch size |
 | `training` | `gradient_accumulation_steps` | `1` | Gradient accumulation steps (effective batch size = 16) |
@@ -157,17 +157,48 @@ Official full run on known-intent validation rows (`n = 3,000`; `test` not evalu
 
 | Metric | Value |
 | --- | --- |
-| Accuracy | `0.9407` (2,822 / 3,000) |
-| Macro F1 | `0.9400` |
-| Macro Precision | `0.9464` |
-| Macro Recall | `0.9407` |
-| Weighted F1 | `0.9400` |
-| Validation Loss | `0.4974` |
-| Best Epoch | `3.0` (epoch 1 macro F1: `0.8169`, epoch 2: `0.9281`, epoch 3: `0.9400`) |
-| Training Time | `164.6 s` (~2.7 min; total CLI wall time `177.2 s`) |
+| Accuracy | `0.9620` (2,886 / 3,000) |
+| Macro F1 | `0.9618` |
+| Macro Precision | `0.9650` |
+| Macro Recall | `0.9620` |
+| Weighted F1 | `0.9618` |
+| Validation Loss | `0.1854` |
+| Best Epoch | `5.0` (checkpoint `checkpoint-4690`) |
+| Training Time | `271.4 s` (~4.5 min; total CLI wall time `284 s`) |
 | Device | `cuda` (`NVIDIA GeForce RTX 4060 Ti`, fp16) |
 
-Recomputing accuracy and macro F1 in `float32` from `distilbert_val_predictions.csv` (known rows only) matches `distilbert_metrics.json` exactly (`0.940667` accuracy, `0.939961` macro F1).
+Recomputing accuracy and macro F1 in `float32` from `distilbert_val_predictions.csv` (known rows only) matches `distilbert_metrics.json` exactly (`0.962000` accuracy, `0.961819` macro F1).
+
+### Per-Epoch Validation Progression
+
+| Epoch | Global Step | Eval Loss | Accuracy | Macro F1 | Macro Precision | Macro Recall |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 938 | `1.1643` | `0.8657` | `0.8577` | `0.8844` | `0.8657` |
+| 2 | 1,876 | `0.2692` | `0.9457` | `0.9453` | `0.9509` | `0.9457` |
+| 3 | 2,814 | `0.1889` | `0.9580` | `0.9577` | `0.9613` | `0.9580` |
+| 4 | 3,752 | `0.1856` | `0.9613` | `0.9611` | `0.9644` | `0.9613` |
+| 5 | 4,690 | `0.1854` | `0.9620` | `0.9618` | `0.9650` | `0.9620` |
+
+## Hyperparameter Tuning
+
+The initial official baseline (`lr = 2e-5`, `3` epochs) had not converged: the best checkpoint was the final epoch, with validation macro F1 still rising (`0.8169 -> 0.9281 -> 0.9400`) and validation loss still falling steeply (`1.9968 -> 0.7097 -> 0.4974`).
+
+A small validation-only sweep evaluated learning rates `{2e-5, 3e-5, 5e-5}` for `5` epochs (`configs/tuning/distilbert_lr{2e-5,3e-5,5e-5}_ep5.yaml`, results in `artifacts/results/tuning/<run>/`), keeping seed `42` and all other hyperparameters identical to `configs/distilbert.yaml`. Selection used known-intent validation macro F1 only (from each run's `load_best_model_at_end` checkpoint), with tie-breaking (`|diff| < 0.001`) preferring fewer configured epochs and then a lower learning rate. The held-out test split remained untouched throughout.
+
+| Config | LR | Epochs | Best Epoch | Best Val Macro F1 | Val Accuracy | Eval Loss (Best) | Per-Epoch Macro F1 | Train Time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: |
+| Baseline (`configs/distilbert.yaml`, pre-tuning) | `2e-5` | 3 | 3.0 | `0.9400` (`0.939961`) | `0.9407` | `0.4974` | `0.8169, 0.9281, 0.9400` | `164.6 s` |
+| `distilbert_lr2e-5_ep5` | `2e-5` | 5 | 5.0 | `0.9588` (`0.958821`) | `0.9590` | `0.2027` | `0.7926, 0.9285, 0.9497, 0.9568, 0.9588` | `274.4 s` |
+| **`distilbert_lr3e-5_ep5` (Winner)** | **`3e-5`** | **5** | **5.0** | **`0.9618` (`0.961819`)** | **`0.9620`** | **`0.1854`** | **`0.8577, 0.9453, 0.9577, 0.9611, 0.9618`** | **`270.8 s`** |
+| `distilbert_lr5e-5_ep5` | `5e-5` | 5 | 4.0 | `0.9621` (`0.962050`) | `0.9623` | `0.1896` | `0.9115, 0.9536, 0.9605, 0.9621, 0.9618` | `270.7 s` |
+
+**Selection rationale:** All three 5-epoch runs improved substantially over the 3-epoch baseline (`+0.0189` to `+0.0221` macro F1). The top two runs (`lr = 5e-5` at `0.962050` and `lr = 3e-5` at `0.961819`) tied within `< 0.001` (`|diff| = 0.000231`, a 1-sample difference out of 3,000) and share the same configured epoch count (`5`). By the lower-LR tie-breaker, `distilbert_lr3e-5_ep5` won; it also achieved the lowest validation loss (`0.1854` vs. `0.1896`) and converged smoothly without epoch-5 degradation.
+
+**Official configuration update (before -> after):**
+- `training.learning_rate`: `0.00002` (`2e-5`) -> `0.00003` (`3e-5`)
+- `training.num_train_epochs`: `3` -> `5`
+
+Re-running the official training pipeline with the updated `configs/distilbert.yaml` reproduced the winning tuning run exactly (`val_macro_f1 = 0.961819`, `val_accuracy = 0.962000`, `eval_loss = 0.185368`, identical `model.safetensors` SHA-256).
 
 ### Token-Length and Truncation Statistics
 
@@ -182,69 +213,73 @@ No utterances were truncated in either split at `max_length = 64`.
 
 ## Error Analysis
 
-Analysis is restricted to the 3,000 known-intent validation rows (`is_ood == False`), where the classifier made 178 errors (`accuracy = 0.9407`).
+Analysis is restricted to the 3,000 known-intent validation rows (`is_ood == False`), where the tuned classifier made 114 errors (`accuracy = 0.9620`), down from 178 errors (`accuracy = 0.9407`) in the 3-epoch baseline.
 
 ### 10 Lowest-F1 Intents
 
 | Intent | F1 | Precision | Recall | Support |
 | --- | ---: | ---: | ---: | ---: |
-| `todo_list` | 0.7027 | 0.7647 | 0.6500 | 20 |
-| `nutrition_info` | 0.7097 | 1.0000 | 0.5500 | 20 |
-| `shopping_list` | 0.7500 | 1.0000 | 0.6000 | 20 |
-| `accept_reservations` | 0.7647 | 0.9286 | 0.6500 | 20 |
-| `what_can_i_ask_you` | 0.7843 | 0.6452 | 1.0000 | 20 |
-| `restaurant_reservation` | 0.8000 | 0.9333 | 0.7000 | 20 |
-| `shopping_list_update` | 0.8000 | 0.7200 | 0.9000 | 20 |
-| `confirm_reservation` | 0.8085 | 0.7037 | 0.9500 | 20 |
-| `todo_list_update` | 0.8095 | 0.7727 | 0.8500 | 20 |
-| `no` | 0.8205 | 0.8421 | 0.8000 | 20 |
+| `restaurant_reservation` | 0.7778 | 0.8750 | 0.7000 | 20 |
+| `what_can_i_ask_you` | 0.8333 | 0.7143 | 1.0000 | 20 |
+| `nutrition_info` | 0.8571 | 1.0000 | 0.7500 | 20 |
+| `reminder` | 0.8571 | 1.0000 | 0.7500 | 20 |
+| `todo_list` | 0.8780 | 0.8571 | 0.9000 | 20 |
+| `income` | 0.8837 | 0.8261 | 0.9500 | 20 |
+| `oil_change_when` | 0.8837 | 0.8261 | 0.9500 | 20 |
+| `change_accent` | 0.8889 | 1.0000 | 0.8000 | 20 |
+| `expiration_date` | 0.8889 | 1.0000 | 0.8000 | 20 |
+| `freeze_account` | 0.8889 | 0.8000 | 1.0000 | 20 |
+
+*(Note: `payday` and `rewards_balance` are also tied at F1 `0.8889`.)*
 
 ### Top 10 Confused Pairs (True -> Predicted)
 
 | True Intent | Predicted Intent | Count |
 | --- | --- | ---: |
-| `accept_reservations` | `confirm_reservation` | 6 |
-| `shopping_list` | `shopping_list_update` | 6 |
-| `last_maintenance` | `oil_change_when` | 5 |
 | `change_accent` | `freeze_account` | 3 |
-| `new_card` | `application_status` | 3 |
-| `nutrition_info` | `calories` | 3 |
-| `nutrition_info` | `ingredient_substitution` | 3 |
+| `expiration_date` | `replacement_card_duration` | 3 |
 | `redeem_rewards` | `rewards_balance` | 3 |
-| `repeat` | `what_can_i_ask_you` | 3 |
-| `todo_list` | `todo_list_update` | 3 |
+| `account_blocked` | `freeze_account` | 2 |
+| `last_maintenance` | `oil_change_when` | 2 |
+| `nutrition_info` | `ingredient_substitution` | 2 |
+| `order_status` | `order` | 2 |
+| `payday` | `bill_due` | 2 |
+| `payday` | `income` | 2 |
+| `reminder` | `todo_list` | 2 |
 
-*(Note: `todo_list -> what_can_i_ask_you` is also tied at count 3.)*
+*(Note: `reminder -> what_can_i_ask_you`, `repeat -> what_can_i_ask_you`, `restaurant_reservation -> change_ai_name`, `rollover_401k -> carry_on`, and `schedule_maintenance -> oil_change_when` are also tied at count 2.)*
 
 ### Representative Misclassified Utterances
 
 | Utterance | True Intent | Predicted Intent | Confidence |
 | --- | --- | --- | ---: |
-| `will i be able to schedule a reservation at 4 seasons in los angeles` | `accept_reservations` | `confirm_reservation` | 0.4775 |
-| `did i add salt to my shopping list` | `shopping_list` | `shopping_list_update` | 0.6172 |
-| `did i put cutting the grass on my todo list` | `todo_list` | `todo_list_update` | 0.5146 |
-| `when did i change my oil` | `last_maintenance` | `oil_change_when` | 0.5667 |
-| `how many grams of sodium are in potato chips` | `nutrition_info` | `calories` | 0.6295 |
-| `tell me about the chase credit card application process` | `new_card` | `application_status` | 0.7927 |
-| `help me change my account` | `change_accent` | `freeze_account` | 0.6120 |
-| `how do i ask about the weather in chinese` | `translate` | `weather` | 0.7541 |
+| `help me change my account` | `change_accent` | `freeze_account` | 0.9864 |
+| `my card will work until what month` | `expiration_date` | `replacement_card_duration` | 0.8984 |
+| `how do i get my rewards from my visa card` | `redeem_rewards` | `rewards_balance` | 0.9700 |
+| `need help with frozen bank account` | `account_blocked` | `freeze_account` | 0.9768 |
+| `how long since i swapped oil` | `last_maintenance` | `oil_change_when` | 0.8158 |
+| `what is on my to do list` | `reminder` | `todo_list` | 0.9960 |
+| `what is my pay` | `payday` | `income` | 0.9940 |
+| `how do i ask about the weather in chinese` | `translate` | `weather` | 0.9825 |
 
 ### Likely Causes
 
-Most validation errors occur between near-duplicate intent pairs inside the same domain where subtle phrasing distinguishes read vs. write or general vs. specific queries (e.g., `shopping_list` vs. `shopping_list_update`, `todo_list` vs. `todo_list_update`, `accept_reservations` vs. `confirm_reservation`, and `last_maintenance` vs. `oil_change_when`). In list-checking questions such as *"did i add salt to my shopping list"*, the verb *"add"* triggers the update intent even though the speaker is checking list contents. Similarly, domain-specific keywords pull multi-clause utterances toward a stronger lexical neighbor, such as *"weather"* dominating *"in chinese"* in `translate -> weather`, or *"application"* pulling `new_card` toward `application_status`. A small share of errors also stems from source-dataset typos and label noise (for instance, *"help me change my account"* labeled `change_accent`, where "account" was likely intended as "accent").
+With 5 epochs at `lr = 3e-5`, many of the 3-epoch under-training confusions (such as `accept_reservations -> confirm_reservation` and `shopping_list -> shopping_list_update`) largely disappeared. The remaining 114 errors concentrate in genuinely overlapping fine-grained intent pairs within the same domain (`expiration_date` vs. `replacement_card_duration`, `redeem_rewards` vs. `rewards_balance`, `account_blocked` vs. `freeze_account`, `payday` vs. `income`/`bill_due`, and `last_maintenance`/`schedule_maintenance` vs. `oil_change_when`). A noticeable share of the highest-confidence errors also reflects source-dataset typos or noisy gold labels—for example, *"help me change my account"* and *"i need to change my account"* labeled `change_accent` (likely intended as "accent"), *"what is on my to do list"* labeled `reminder`, and *"allow me to turn on the lights"* labeled `restaurant_reservation`.
 
 ### Descriptive Confidence Summary (Validation)
 
 Reported purely as descriptive statistics from the exported validation CSV (OOD scoring and threshold selection are handled in a separate module):
 
-- Mean maximum softmax confidence on known validation rows (`n = 3,000`): **`0.7030`** (correctly classified: `0.7235`; misclassified: `0.3790`).
-- Mean maximum softmax confidence on OOS validation rows (`n = 100`): **`0.1975`**.
+- Mean maximum softmax confidence on known validation rows (`n = 3,000`): **`0.9755`** (correctly classified: `0.9848`; misclassified: `0.7408`).
+- Mean maximum softmax confidence on OOS validation rows (`n = 100`): **`0.5190`**.
+
+Compared with the under-converged 3-epoch baseline (known `0.7030` vs. OOS `0.1975`), the converged 5-epoch model produces sharper softmax distributions while retaining a `0.4565` mean confidence separation between known and OOS validation queries; calibration and OOD thresholding remain in the separate OOD module.
 
 ## Reproducibility
 
 | Item | Value |
 | --- | --- |
-| Git commit (at training time) | `81aa011ee72de0747a02f90029f4062c52d79c7e` |
+| Git commit (at training time) | `5aebd5b564755652bc73ced3a1fe3fa6537f781e` |
 | Random seed | `42` |
 | Pretrained model revision | `12040accade4e8a0f71eabdb258fecc2e7e948be` |
 | Python | `3.13.12` |
@@ -255,26 +290,29 @@ Reported purely as descriptive statistics from the exported validation CSV (OOD 
 | Validation split fingerprint | `d6f7ca8e5307b664` |
 | Test split fingerprint | `57ba29a2c365a450` |
 | Saved weights file | `model.safetensors` |
-| Saved weights SHA-256 | `20179ed29b34e8eaa64fbbd573177f9ceafdad9ba03629f3d95812b27f69fb4a` |
+| Saved weights SHA-256 | `47d80cbe52b579631ff19b3ceceed1cb1f07126b679c3c0d4baaae6dd9ddbe3f` |
 
 ## Model Handoff
 
 Model weights are git-ignored (`artifacts/models/` is excluded from version control) and must be shared outside Git.
 
-- **Shared model link: TBD**
+- **Shared model link:** [distilbert_handoff.zip](https://drive.google.com/file/d/19USIo99HlfNucOHTNik92FXOA11H3V5Y/view?usp=sharing) (~251 MB, SHA-256 `141e0d4ee6972d08227161ae622a92fb5dc27734b69d8de18922c2114c909d18`)
 
-Expected contents of `artifacts/models/distilbert/` (~269 MB total):
+Extract the archive at the repository root. Paths inside it mirror the repository layout:
 
-- `model.safetensors` (~268.3 MB) — fine-tuned classifier weights
-- `config.json` — model architecture and `id2label` / `label2id` mappings
-- `label_mapping.json` — contiguous-to-original label maps, `class_ids`, `oos_label_id`, tokenizer settings
-- `tokenizer.json` and `tokenizer_config.json` — saved DistilBERT fast tokenizer
-- `training_args.bin` — serialized Trainer arguments
+- `artifacts/models/distilbert/model.safetensors` — fine-tuned classifier weights
+- `artifacts/models/distilbert/config.json` — model architecture and `id2label` / `label2id` mappings
+- `artifacts/models/distilbert/label_mapping.json` — contiguous-to-original label maps, `class_ids`, `oos_label_id`, tokenizer settings
+- `artifacts/models/distilbert/tokenizer.json` and `tokenizer_config.json` — saved DistilBERT fast tokenizer
+- `artifacts/results/distilbert_val_predictions.csv` and `distilbert_val_outputs.npz` — full validation predictions, probabilities and logits
+- `artifacts/results/distilbert_metrics.json` and `distilbert_metadata.json` — same files as in the repository
 
-Verify integrity after download by checking the SHA-256 hash of `model.safetensors` against `distilbert_metadata.json` (`20179ed29b34e8eaa64fbbd573177f9ceafdad9ba03629f3d95812b27f69fb4a`).
+After extraction, the model loads with `load_transformer("artifacts/models/distilbert")` and the export command above works without retraining.
+
+Verify integrity after download by checking the SHA-256 hash of `model.safetensors` against `distilbert_metadata.json` (`47d80cbe52b579631ff19b3ceceed1cb1f07126b679c3c0d4baaae6dd9ddbe3f`).
 
 ## Known Limitations
 
 - **Single run / single seed (`42`)**: No multi-seed variance estimate has been measured yet.
-- **No hyperparameter tuning**: Trained once with the default `configs/distilbert.yaml` settings (3 epochs, `lr=2e-5`); validation loss and macro F1 were still improving through epoch 3.
+- **Limited hyperparameter search**: Validation-only tuning covered learning rates `{2e-5, 3e-5, 5e-5}` and `3–5` epochs; other hyperparameters (batch size, warmup fraction, weight decay, dropout) remained at their defaults.
 - **No OOD detection or calibration here**: This classifier only outputs 150-class known-intent logits and softmax probabilities. OOD scoring, calibration, and threshold selection are performed separately on the exported validation artifacts, and the test split remains untouched.
