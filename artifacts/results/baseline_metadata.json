@@ -196,6 +196,19 @@
   },
   "training_time_seconds": 4.005325417034328,
   "n_train_samples": 15000,
+  "checkpoint_sha256": "5b88406b8da2df9e8244a2d7b3a7cd5f13a026431d51b7e0b8c553a67ebedfef",
+  "git_commit": "97b1b52d23a4b3e961531ba16c3b7bf20ee6e988",
   "model_path": "artifacts/models/baseline.joblib",
-  "validation_predictions_path": "artifacts/results/baseline_val_predictions.csv"
+  "validation_predictions_path": "artifacts/results/baseline_val_predictions.csv",
+  "validation_outputs_path": "artifacts/results/baseline_val_outputs.npz",
+  "test_predictions_path": "artifacts/results/baseline_test_predictions.csv",
+  "test_outputs_path": "artifacts/results/baseline_test_outputs.npz",
+  "exports": {
+    "validation": {
+      "csv": "artifacts/results/baseline_val_predictions.csv",
+      "npz": "artifacts/results/baseline_val_outputs.npz",
+      "n_rows": 3100,
+      "checkpoint_sha256": "5b88406b8da2df9e8244a2d7b3a7cd5f13a026431d51b7e0b8c553a67ebedfef"
+    }
+  }
 }

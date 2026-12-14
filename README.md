@@ -26,20 +26,27 @@ python3.13 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 python -m pip install -r requirements-dev.txt
-python -m src.train_baseline
+python -m src.train_baseline --mode train
+python -m src.train_baseline --mode export --split validation
+python -m src.train_baseline --mode export --split test
+python -m src.train_baseline --mode eval-test
 ```
 
 In Windows PowerShell, create and activate the environment with `py -3.13 -m venv .venv` and
 `.\.venv\Scripts\Activate.ps1`, then run the same pip install and training commands.
 Training loads the shared dataset through `src.data`, fits the configured TF-IDF + Logistic
-Regression pipeline, and writes:
+Regression pipeline, evaluates validation known rows only, and writes:
 
 - `artifacts/models/baseline.joblib` - fitted pipeline, ignored by Git.
-- `artifacts/results/baseline_metrics.json` - known-intent validation and test metrics.
-- `artifacts/results/baseline_metadata.json` - dataset fingerprints, parameters, class order,
-	software versions, and training time.
-- `artifacts/results/baseline_val_predictions.csv` - all validation predictions, ignored by Git
-	because it contains utterance text.
+- `artifacts/results/baseline_metrics.json` - known-intent validation metrics and preserved test metrics.
+- `artifacts/results/baseline_metadata.json` - checkpoint hash, git commit, dataset fingerprints,
+  parameters, class order, software versions, training time, and artifact paths.
+- `artifacts/results/baseline_val_predictions.csv` - all 3,100 validation rows.
+- `artifacts/results/baseline_val_outputs.npz` - full validation probability matrix.
+
+The default `train` command does not evaluate test. Export commands load the existing checkpoint,
+do not call `fit()`, and write only the requested split. The test export contains all 5,500 test
+rows and is not run as part of normal training or validation export.
 
 TF-IDF settings are in `configs/baseline.yaml`: lowercase text, unigram/bigram features,
 `min_df=2`, up to 50,000 features, and sublinear term frequency. Logistic Regression uses
@@ -69,11 +76,18 @@ confidence = probabilities.max(axis=1)
 through `load_clinc150()["metadata"]["label_id_to_name"]`. The baseline does not reject any
 request; `confidence` is the maximum known-intent probability, not a threshold decision.
 
-The validation CSV uses this schema: `split`, `sample_id`, `text`, `true_label`,
+Prediction CSV files use this schema: `split`, `sample_id`, `text`, `true_label`,
 `true_label_name`, `is_ood`, `predicted_label`, `predicted_label_name`, and `confidence`.
-`sample_id` is the row position in the original validation split. The probability is retained
-without an early rounding step. Model `classes_` in `baseline_metadata.json` documents the
-probability column order.
+`sample_id` is the row position in the original split. The NPZ files contain `sample_ids`,
+`class_ids`, and `probabilities`. They use unrounded float probabilities and the same row order
+as the CSV. NPZ shapes are `(3100, 150)` for validation and `(5500, 150)` for test.
+
+Probability column `i` corresponds to `class_ids[i]` in `clf.classes_`; `class_ids` and
+`baseline_metadata.json.class_order` use this same convention. Load NPZ files with
+`numpy.load(path, allow_pickle=False)`.
+
+Exported CSV and NPZ prediction artifacts are ignored by Git under
+`artifacts/results/*_predictions.csv` and `artifacts/results/*_outputs.npz`.
 
 ## Baseline Results
 
@@ -84,7 +98,7 @@ Results from the recorded run (Python 3.13.5, scikit-learn 1.10.0):
 | Validation, known only | 3,000 | 0.8833 | 0.8827 |
 | Test, known only | 4,500 | 0.8893 | 0.8883 |
 
-The fit took about 3.50 seconds in that run; elapsed time depends on the machine. Exact values,
+The fit took about 4.01 seconds in that run; elapsed time depends on the machine. The known-only test metrics were evaluated on 2026-12-14 and were not used for tuning. Exact values,
 split fingerprints, and effective estimator parameters are recorded in `artifacts/results/`.
 
 ## Validation Error Analysis

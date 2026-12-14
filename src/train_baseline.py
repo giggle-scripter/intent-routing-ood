@@ -1,7 +1,10 @@
 # baseline training and evaluation
 
+import argparse
+import hashlib
 import json
 import platform
+import subprocess
 import time
 from pathlib import Path
 
@@ -64,26 +67,30 @@ def evaluate_classifier(pipeline, frame):
     }
 
 
-def build_validation_predictions(pipeline, validation, metadata):
+def build_split_predictions(pipeline, frame, split_name, metadata):
     # map probability columns back to original label ids
     clf = pipeline.named_steps["classifier"]
-    probs = pipeline.predict_proba(validation["text"])
+    probs = pipeline.predict_proba(frame["text"])
     preds = clf.classes_[np.argmax(probs, axis=1)]
     id_to_name = metadata["label_id_to_name"]
 
     return pd.DataFrame(
         {
-            "split": "validation",
-            "sample_id": np.arange(len(validation), dtype=int),
-            "text": validation["text"].to_numpy(),
-            "true_label": validation["label"].to_numpy(),
-            "true_label_name": validation["label_name"].to_numpy(),
-            "is_ood": validation["is_ood"].to_numpy(),
+            "split": split_name,
+            "sample_id": np.arange(len(frame), dtype=int),
+            "text": frame["text"].to_numpy(),
+            "true_label": frame["label"].to_numpy(),
+            "true_label_name": frame["label_name"].to_numpy(),
+            "is_ood": frame["is_ood"].to_numpy(),
             "predicted_label": preds,
             "predicted_label_name": pd.Series(preds).map(id_to_name).to_numpy(),
             "confidence": np.max(probs, axis=1),
         }
     )
+
+
+def build_validation_predictions(pipeline, validation, metadata):
+    return build_split_predictions(pipeline, validation, "validation", metadata)
 
 
 def train_baseline(data, config):
@@ -95,62 +102,187 @@ def train_baseline(data, config):
     return pipeline, time.perf_counter() - start_time
 
 
+def checkpoint_sha256():
+    digest = hashlib.sha256()
+    with _MODEL_PATH.open("rb") as model_file:
+        for chunk in iter(lambda: model_file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def git_commit_hash():
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=_PROJECT_ROOT,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return result.stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def relative_artifact_path(path):
+    return str(path.relative_to(_PROJECT_ROOT))
+
+
+def export_split(pipeline, data, split_name):
+    if split_name not in ("validation", "test"):
+        raise ValueError("split must be 'validation' or 'test'")
+
+    frame = data["splits"][split_name]
+    preds = build_split_predictions(pipeline, frame, split_name, data["metadata"])
+    probs = pipeline.predict_proba(frame["text"])
+    clf = pipeline.named_steps["classifier"]
+
+    prefix = "val" if split_name == "validation" else "test"
+    csv_path = _RESULTS_DIR / f"baseline_{prefix}_predictions.csv"
+    npz_path = _RESULTS_DIR / f"baseline_{prefix}_outputs.npz"
+    preds.to_csv(csv_path, index=False)
+    np.savez_compressed(
+        npz_path,
+        sample_ids=preds["sample_id"].to_numpy(dtype=np.int64),
+        class_ids=clf.classes_,
+        probabilities=probs,
+    )
+
+
+def load_export_metadata():
+    path = _RESULTS_DIR / "baseline_metadata.json"
+    if path.exists():
+        with path.open(encoding="utf-8") as metadata_file:
+            return json.load(metadata_file)
+    return {}
+
+
+def save_metadata(metadata):
+    _RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    path = _RESULTS_DIR / "baseline_metadata.json"
+    with path.open("w", encoding="utf-8") as output_file:
+        json.dump(metadata, output_file, indent=2)
+        output_file.write("\n")
+
+
 def save_results(pipeline, data, config, training_time_seconds):
     # save model and experiment results
     _MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
     _RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
     val_known = get_known_split(data, "validation")
-    test_known = get_known_split(data, "test")
-    metrics = {
-        "validation": evaluate_classifier(pipeline, val_known),
-        "test": evaluate_classifier(pipeline, test_known),
-    }
-    val_preds = build_validation_predictions(
-        pipeline, data["splits"]["validation"], data["metadata"]
-    )
+    metrics = {"validation": evaluate_classifier(pipeline, val_known)}
+    metrics_path = _RESULTS_DIR / "baseline_metrics.json"
+    if metrics_path.exists():
+        with metrics_path.open(encoding="utf-8") as metrics_file:
+            existing = json.load(metrics_file)
+        if "test" in existing:
+            metrics["test"] = existing["test"]
 
     joblib.dump(pipeline, _MODEL_PATH)
-    with (_RESULTS_DIR / "baseline_metrics.json").open("w", encoding="utf-8") as output_file:
+    sha256 = checkpoint_sha256()
+    with metrics_path.open("w", encoding="utf-8") as output_file:
         json.dump(metrics, output_file, indent=2)
         output_file.write("\n")
-    val_preds.to_csv(_RESULTS_DIR / "baseline_val_predictions.csv", index=False)
+
+    export_split(pipeline, data, "validation")
 
     clf = pipeline.named_steps["classifier"]
-    metadata = {
-        "dataset": {
-            "name": data["dataset_name"],
-            "config": data["dataset_config"],
-            "split_fingerprints": data["fingerprints"],
-        },
-        "random_seed": config["random_seed"],
-        "tfidf_parameters": config["tfidf"],
-        "logistic_regression_parameters": {
-            **config["classifier"],
-            "random_state": config["random_seed"],
-        },
-        "classifier_parameters_used": clf.get_params(deep=False),
-        "class_order": clf.classes_.tolist(),
-        "versions": {
-            "python": platform.python_version(),
-            "scikit_learn": sklearn.__version__,
-        },
-        "training_time_seconds": training_time_seconds,
-        "n_train_samples": len(get_known_split(data, "train")),
-        "model_path": str(_MODEL_PATH.relative_to(_PROJECT_ROOT)),
-        "validation_predictions_path": str(
-            (_RESULTS_DIR / "baseline_val_predictions.csv").relative_to(_PROJECT_ROOT)
-        ),
-    }
-    with (_RESULTS_DIR / "baseline_metadata.json").open("w", encoding="utf-8") as output_file:
-        json.dump(metadata, output_file, indent=2)
-        output_file.write("\n")
+    metadata = load_export_metadata()
+    metadata.update(
+        {
+            "dataset": {
+                "name": data["dataset_name"],
+                "config": data["dataset_config"],
+                "split_fingerprints": data["fingerprints"],
+            },
+            "random_seed": config["random_seed"],
+            "tfidf_parameters": config["tfidf"],
+            "logistic_regression_parameters": {
+                **config["classifier"],
+                "random_state": config["random_seed"],
+            },
+            "classifier_parameters_used": clf.get_params(deep=False),
+            "class_order": clf.classes_.tolist(),
+            "checkpoint_sha256": sha256,
+            "git_commit": git_commit_hash(),
+            "versions": {
+                "python": platform.python_version(),
+                "scikit_learn": sklearn.__version__,
+            },
+            "training_time_seconds": training_time_seconds,
+            "n_train_samples": len(get_known_split(data, "train")),
+            "model_path": relative_artifact_path(_MODEL_PATH),
+            "validation_predictions_path": relative_artifact_path(
+                _RESULTS_DIR / "baseline_val_predictions.csv"
+            ),
+            "validation_outputs_path": relative_artifact_path(
+                _RESULTS_DIR / "baseline_val_outputs.npz"
+            ),
+            "test_predictions_path": relative_artifact_path(
+                _RESULTS_DIR / "baseline_test_predictions.csv"
+            ),
+            "test_outputs_path": relative_artifact_path(
+                _RESULTS_DIR / "baseline_test_outputs.npz"
+            ),
+        }
+    )
+    save_metadata(metadata)
 
 
 def main():
-    # train and save the baseline
+    parser = argparse.ArgumentParser(description="Train or export the baseline model")
+    parser.add_argument("--mode", choices=("train", "export", "eval-test"), default="train")
+    parser.add_argument("--split", choices=("validation", "test"), default="validation")
+    args = parser.parse_args()
+
     config = load_config()
     data = load_clinc150()
+
+    if args.mode in ("export", "eval-test"):
+        pipeline = joblib.load(_MODEL_PATH)
+        if args.mode == "eval-test":
+            test_known = get_known_split(data, "test")
+            metrics = evaluate_classifier(pipeline, test_known)
+            print(
+                f"Test known: n={metrics['n_samples']}, "
+                f"accuracy={metrics['accuracy']:.4f}, macro_f1={metrics['macro_f1']:.4f}"
+            )
+            return
+
+        actual_sha256 = checkpoint_sha256()
+        metadata = load_export_metadata()
+        recorded_sha256 = metadata.get("checkpoint_sha256")
+        if recorded_sha256 and recorded_sha256 != actual_sha256:
+            raise RuntimeError("checkpoint SHA-256 does not match baseline metadata")
+        metadata["checkpoint_sha256"] = actual_sha256
+        metadata["git_commit"] = git_commit_hash()
+        metadata.setdefault("dataset", {})
+        metadata["dataset"].update(
+            {
+                "name": data["dataset_name"],
+                "config": data["dataset_config"],
+                "split_fingerprints": data["fingerprints"],
+            }
+        )
+        metadata["class_order"] = pipeline.named_steps["classifier"].classes_.tolist()
+
+        export_split(pipeline, data, args.split)
+        prefix = "val" if args.split == "validation" else "test"
+        row_count = len(data["splits"][args.split])
+        metadata.setdefault("exports", {})[args.split] = {
+            "csv": relative_artifact_path(_RESULTS_DIR / f"baseline_{prefix}_predictions.csv"),
+            "npz": relative_artifact_path(_RESULTS_DIR / f"baseline_{prefix}_outputs.npz"),
+            "n_rows": row_count,
+            "checkpoint_sha256": actual_sha256,
+        }
+        save_metadata(metadata)
+        print(
+            f"Exported {args.split}: n={row_count}, "
+            f"checkpoint_sha256={actual_sha256}"
+        )
+        return
+
     pipeline, train_time = train_baseline(data, config)
     save_results(pipeline, data, config, train_time)
 
@@ -158,7 +290,8 @@ def main():
     with metrics_path.open(encoding="utf-8") as metrics_file:
         metrics = json.load(metrics_file)
     print(f"Model saved to {_MODEL_PATH.relative_to(_PROJECT_ROOT)}")
-    for split_name, scores in metrics.items():
+    for split_name in ("validation",):
+        scores = metrics[split_name]
         print(
             f"{split_name.title()} known: n={scores['n_samples']}, "
             f"accuracy={scores['accuracy']:.4f}, macro_f1={scores['macro_f1']:.4f}"

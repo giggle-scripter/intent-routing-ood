@@ -8,5 +8,7 @@
     "n_samples": 4500,
     "accuracy": 0.8893333333333333,
     "macro_f1": 0.8883183672063039
-  }
+  },
+  "evaluation_date": "2026-12-14",
+  "test_evaluation_note": "Known-only test metrics; evaluated separately, not used to tune the model."
 }

@@ -1,4 +1,5 @@
 import json
+import sys
 
 import joblib
 import numpy as np
@@ -223,3 +224,89 @@ def test_classification_metrics_are_computed_correctly():
     assert metrics["n_samples"] == 4
     assert metrics["accuracy"] == pytest.approx(0.75)
     assert metrics["macro_f1"] == pytest.approx(11 / 15)
+
+
+def test_npz_export_keys_shapes_row_sums_and_pickle_setting(
+    prepared_data, config, monkeypatch, tmp_path
+):
+    pipeline, _ = baseline.train_baseline(prepared_data, config)
+    monkeypatch.setattr(baseline, "_PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(baseline, "_RESULTS_DIR", tmp_path / "results")
+    baseline._RESULTS_DIR.mkdir()
+
+    baseline.export_split(pipeline, prepared_data, "validation")
+
+    csv = pd.read_csv(baseline._RESULTS_DIR / "baseline_val_predictions.csv")
+    npz_path = baseline._RESULTS_DIR / "baseline_val_outputs.npz"
+    with np.load(npz_path, allow_pickle=False) as outputs:
+        assert set(outputs.files) == {"sample_ids", "class_ids", "probabilities"}
+        assert outputs["sample_ids"].shape == (3,)
+        assert outputs["class_ids"].tolist() == [0, 2]
+        assert outputs["probabilities"].shape == (3, 2)
+        np.testing.assert_allclose(outputs["probabilities"].sum(axis=1), np.ones(3))
+        assert csv["sample_id"].to_numpy().tolist() == outputs["sample_ids"].tolist()
+
+
+def test_csv_npz_argmax_and_confidence_agree(prepared_data, config, monkeypatch, tmp_path):
+    pipeline, _ = baseline.train_baseline(prepared_data, config)
+    monkeypatch.setattr(baseline, "_PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(baseline, "_RESULTS_DIR", tmp_path / "results")
+    baseline._RESULTS_DIR.mkdir()
+
+    baseline.export_split(pipeline, prepared_data, "validation")
+
+    csv = pd.read_csv(baseline._RESULTS_DIR / "baseline_val_predictions.csv")
+    with np.load(
+        baseline._RESULTS_DIR / "baseline_val_outputs.npz", allow_pickle=False
+    ) as outputs:
+        probabilities = outputs["probabilities"]
+        class_ids = outputs["class_ids"]
+
+    predicted = class_ids[np.argmax(probabilities, axis=1)]
+    np.testing.assert_allclose(csv["confidence"].to_numpy(), probabilities.max(axis=1))
+    assert csv["predicted_label"].to_numpy().tolist() == predicted.tolist()
+
+
+def test_export_does_not_fit_and_does_not_overwrite_other_split(
+    prepared_data, config, monkeypatch, tmp_path
+):
+    pipeline, _ = baseline.train_baseline(prepared_data, config)
+    monkeypatch.setattr(baseline, "_PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(baseline, "_MODEL_PATH", tmp_path / "baseline.joblib")
+    monkeypatch.setattr(baseline, "_RESULTS_DIR", tmp_path / "results")
+    baseline._RESULTS_DIR.mkdir()
+    joblib.dump(pipeline, baseline._MODEL_PATH)
+
+    def reject_fit(*args, **kwargs):
+        raise AssertionError("export called fit")
+
+    monkeypatch.setattr(Pipeline, "fit", reject_fit)
+    baseline.export_split(joblib.load(baseline._MODEL_PATH), prepared_data, "validation")
+    val_csv = baseline._RESULTS_DIR / "baseline_val_predictions.csv"
+    val_snapshot = val_csv.read_bytes()
+
+    baseline.export_split(joblib.load(baseline._MODEL_PATH), prepared_data, "test")
+
+    assert val_csv.read_bytes() == val_snapshot
+    assert (baseline._RESULTS_DIR / "baseline_test_predictions.csv").exists()
+    assert (baseline._RESULTS_DIR / "baseline_test_outputs.npz").exists()
+
+
+def test_default_train_mode_does_not_eval_test(prepared_data, config, monkeypatch):
+    pipeline, _ = baseline.train_baseline(prepared_data, config)
+    calls = []
+
+    monkeypatch.setattr(baseline, "load_config", lambda: config)
+    monkeypatch.setattr(baseline, "load_clinc150", lambda: prepared_data)
+    monkeypatch.setattr(baseline, "train_baseline", lambda data, config: (pipeline, 1.0))
+    monkeypatch.setattr(
+        baseline,
+        "save_results",
+        lambda pipeline, data, config, training_time: calls.append("save"),
+    )
+    monkeypatch.setattr(baseline, "evaluate_classifier", lambda *args: calls.append("test"))
+    monkeypatch.setattr(sys, "argv", ["train_baseline"])
+
+    baseline.main()
+
+    assert calls == ["save"]
