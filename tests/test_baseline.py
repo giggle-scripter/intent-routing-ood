@@ -87,7 +87,7 @@ def prepared_data():
         "dataset_config": "small",
         "splits": splits,
         "metadata": metadata,
-        "fingerprints": {},
+        "fingerprints": {name: f"{name}-original" for name in splits},
     }
 
 
@@ -312,8 +312,9 @@ def test_default_train_mode_does_not_eval_test(prepared_data, config, monkeypatc
     assert calls == ["save"]
 
 
-def test_retraining_invalidates_test_metrics_and_old_exports(
-    prepared_data, config, monkeypatch, tmp_path
+@pytest.mark.parametrize("change", ["checkpoint", "test-fingerprint", "unchanged"])
+def test_retraining_keeps_test_results_only_for_same_checkpoint_and_snapshot(
+    change, prepared_data, config, monkeypatch, tmp_path
 ):
     model_path = tmp_path / "models" / "baseline.joblib"
     results_dir = tmp_path / "results"
@@ -350,7 +351,11 @@ def test_retraining_invalidates_test_metrics_and_old_exports(
     old_metadata = json.loads((results_dir / "baseline_metadata.json").read_text())
     assert old_metadata["exports"]["test"]["checkpoint_sha256"] == first_sha256
 
-    retrained_config = {**config, "random_seed": config["random_seed"] + 1}
+    retrained_config = config
+    if change == "checkpoint":
+        retrained_config = {**config, "random_seed": config["random_seed"] + 1}
+    elif change == "test-fingerprint":
+        prepared_data["fingerprints"]["test"] = "test-changed"
     second_pipeline, second_train_time = baseline.train_baseline(
         prepared_data, retrained_config
     )
@@ -361,13 +366,19 @@ def test_retraining_invalidates_test_metrics_and_old_exports(
 
     new_metrics = json.loads((results_dir / "baseline_metrics.json").read_text())
     new_metadata = json.loads((results_dir / "baseline_metadata.json").read_text())
-    assert second_sha256 != first_sha256
-    assert "test" not in new_metrics
-    assert "evaluation_date" not in new_metrics
-    assert "known_test_evaluation" not in new_metadata
+    assert (second_sha256 != first_sha256) == (change == "checkpoint")
     assert new_metadata["checkpoint_sha256"] == second_sha256
-    assert set(new_metadata["exports"]) == {"validation"}
+    assert new_metadata["dataset"]["split_fingerprints"] == prepared_data["fingerprints"]
     assert new_metadata["exports"]["validation"]["checkpoint_sha256"] == second_sha256
+    if change == "unchanged":
+        assert new_metrics["test"] == test_metrics
+        assert new_metadata["known_test_evaluation"] == old_metadata["known_test_evaluation"]
+        assert new_metadata["exports"]["test"] == old_metadata["exports"]["test"]
+    else:
+        assert "test" not in new_metrics
+        assert "evaluation_date" not in new_metrics
+        assert "known_test_evaluation" not in new_metadata
+        assert set(new_metadata["exports"]) == {"validation"}
 
 
 def test_test_export_requires_confirmation_before_loading(
@@ -455,6 +466,54 @@ def test_mismatched_checkpoint_leaves_records_and_exports_unchanged(
         baseline.main()
 
     assert {path: path.read_bytes() for path in before} == before
+
+
+@pytest.mark.parametrize("mode", ["eval-test", "export"])
+@pytest.mark.parametrize(
+    ("missing", "message"),
+    [
+        ("file", "baseline_metadata.json is required"),
+        ("checkpoint_sha256", "missing the checkpoint SHA-256"),
+        ("dataset", "missing dataset provenance"),
+        ("test-fingerprint", "missing the fingerprint for test"),
+    ],
+)
+def test_missing_provenance_stops_before_loading_checkpoint(
+    mode, missing, message, prepared_data, config, monkeypatch, tmp_path
+):
+    checkpoint = tmp_path / "baseline.joblib"
+    checkpoint.write_bytes(b"placeholder checkpoint")
+    monkeypatch.setattr(baseline, "_MODEL_PATH", checkpoint)
+    monkeypatch.setattr(baseline, "_RESULTS_DIR", tmp_path)
+    monkeypatch.setattr(baseline, "load_config", lambda: config)
+    monkeypatch.setattr(baseline, "load_clinc150", lambda: prepared_data)
+    monkeypatch.setattr(sys, "argv", ["train_baseline", "--mode", mode])
+
+    def reject_model_load(*args, **kwargs):
+        pytest.fail("loaded a checkpoint before verifying metadata")
+
+    monkeypatch.setattr(joblib, "load", reject_model_load)
+    metadata_path = tmp_path / "baseline_metadata.json"
+    if missing != "file":
+        metadata = {
+            "checkpoint_sha256": baseline.checkpoint_sha256(),
+            "dataset": {
+                "name": prepared_data["dataset_name"],
+                "config": prepared_data["dataset_config"],
+                "split_fingerprints": prepared_data["fingerprints"].copy(),
+            },
+        }
+        if missing == "test-fingerprint":
+            del metadata["dataset"]["split_fingerprints"]["test"]
+        else:
+            del metadata[missing]
+        metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    before = {path: path.read_bytes() for path in tmp_path.iterdir()}
+
+    with pytest.raises(RuntimeError, match=message):
+        baseline.main()
+
+    assert {path: path.read_bytes() for path in tmp_path.iterdir()} == before
 
 
 def test_split_fingerprint_mismatch_fails_without_writing(

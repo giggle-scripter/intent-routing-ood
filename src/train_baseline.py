@@ -111,21 +111,32 @@ def checkpoint_sha256():
 
 
 def verify_checkpoint_and_dataset(metadata, data):
+    if not isinstance(metadata, dict) or not metadata:
+        raise RuntimeError("baseline_metadata.json is required for export or eval-test")
+    recorded_sha256 = metadata.get("checkpoint_sha256")
+    if not isinstance(recorded_sha256, str) or not recorded_sha256.strip():
+        raise RuntimeError("baseline metadata is missing the checkpoint SHA-256")
     actual_sha256 = checkpoint_sha256()
-    if (
-        "checkpoint_sha256" in metadata
-        and metadata["checkpoint_sha256"] != actual_sha256
-    ):
+    if recorded_sha256 != actual_sha256:
         raise RuntimeError("checkpoint SHA-256 does not match baseline metadata")
 
-    recorded_dataset = metadata.get("dataset", {})
+    recorded_dataset = metadata.get("dataset")
+    if not isinstance(recorded_dataset, dict):
+        raise RuntimeError("baseline metadata is missing dataset provenance")
     for metadata_key, data_key in (("name", "dataset_name"), ("config", "dataset_config")):
         recorded_value = recorded_dataset.get(metadata_key)
-        if recorded_value is not None and recorded_value != data[data_key]:
+        if not isinstance(recorded_value, str) or not recorded_value.strip():
+            raise RuntimeError(f"baseline metadata is missing the dataset {metadata_key}")
+        if recorded_value != data[data_key]:
             raise RuntimeError(f"dataset {metadata_key} does not match baseline metadata")
 
-    recorded_fingerprints = recorded_dataset.get("split_fingerprints", {})
-    for split_name, fingerprint in recorded_fingerprints.items():
+    recorded_fingerprints = recorded_dataset.get("split_fingerprints")
+    if not isinstance(recorded_fingerprints, dict):
+        raise RuntimeError("baseline metadata is missing dataset split fingerprints")
+    for split_name in ("train", "validation", "test"):
+        fingerprint = recorded_fingerprints.get(split_name)
+        if not isinstance(fingerprint, str) or not fingerprint.strip():
+            raise RuntimeError(f"baseline metadata is missing the fingerprint for {split_name}")
         if data["fingerprints"].get(split_name) != fingerprint:
             raise RuntimeError(
                 f"dataset fingerprint for {split_name} does not match baseline metadata"
@@ -203,11 +214,27 @@ def save_results(pipeline, data, config, training_time_seconds):
     joblib.dump(pipeline, _MODEL_PATH)
     sha256 = checkpoint_sha256()
 
+    previous_dataset = metadata.get("dataset")
+    previous_fingerprints = (
+        previous_dataset.get("split_fingerprints") if isinstance(previous_dataset, dict) else None
+    )
+    test_fingerprint = data["fingerprints"].get("test")
+    # The checkpoint can stay identical even when the held-out split changes.
+    same_test_snapshot = (
+        previous_sha256 == sha256
+        and isinstance(previous_fingerprints, dict)
+        and previous_dataset.get("name") == data["dataset_name"]
+        and previous_dataset.get("config") == data["dataset_config"]
+        and isinstance(test_fingerprint, str)
+        and bool(test_fingerprint.strip())
+        and previous_fingerprints.get("test") == test_fingerprint
+    )
+
     if metrics_path.exists():
         with metrics_path.open(encoding="utf-8") as metrics_file:
             existing = json.load(metrics_file)
         if (
-            previous_sha256 == sha256
+            same_test_snapshot
             and existing.get("test", {}).get("checkpoint_sha256") == sha256
         ):
             metrics["test"] = existing["test"]
@@ -223,7 +250,7 @@ def save_results(pipeline, data, config, training_time_seconds):
 
     clf = pipeline.named_steps["classifier"]
     exports = metadata.get("exports", {})
-    if previous_sha256 != sha256:
+    if not same_test_snapshot:
         exports = {}
         metadata.pop("known_test_evaluation", None)
     else:
@@ -317,15 +344,6 @@ def main():
                 json.dump(all_metrics, output_file, indent=2)
                 output_file.write("\n")
 
-            metadata.setdefault("checkpoint_sha256", actual_sha256)
-            metadata.setdefault(
-                "dataset",
-                {
-                    "name": data["dataset_name"],
-                    "config": data["dataset_config"],
-                    "split_fingerprints": data["fingerprints"],
-                },
-            )
             metadata["known_test_evaluation"] = {
                 **metrics,
                 "evaluation_date": all_metrics["evaluation_date"],
@@ -338,15 +356,6 @@ def main():
             )
             return
 
-        metadata.setdefault("checkpoint_sha256", actual_sha256)
-        metadata.setdefault(
-            "dataset",
-            {
-                "name": data["dataset_name"],
-                "config": data["dataset_config"],
-                "split_fingerprints": data["fingerprints"],
-            },
-        )
         metadata["class_order"] = pipeline.named_steps["classifier"].classes_.tolist()
 
         export_split(pipeline, data, args.split)
