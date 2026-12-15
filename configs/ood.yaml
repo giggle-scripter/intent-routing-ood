@@ -1,0 +1,8 @@
+scoring_methods: [msp, entropy, margin]
+threshold_selection: validation_ood_f1
+reject_rule: ">="
+fpr_target: 0.95
+calibration:
+  method: temperature_scaling
+  temperature_bounds: [0.05, 20.0]
+  ece_bins: 15
