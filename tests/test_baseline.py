@@ -337,7 +337,14 @@ def test_retraining_invalidates_test_metrics_and_old_exports(
     monkeypatch.setattr(
         sys,
         "argv",
-        ["train_baseline", "--mode", "export", "--split", "test"],
+        [
+            "train_baseline",
+            "--mode",
+            "export",
+            "--split",
+            "test",
+            "--confirm-test-frozen",
+        ],
     )
     baseline.main()
     old_metadata = json.loads((results_dir / "baseline_metadata.json").read_text())
@@ -361,3 +368,162 @@ def test_retraining_invalidates_test_metrics_and_old_exports(
     assert new_metadata["checkpoint_sha256"] == second_sha256
     assert set(new_metadata["exports"]) == {"validation"}
     assert new_metadata["exports"]["validation"]["checkpoint_sha256"] == second_sha256
+
+
+def test_test_export_requires_confirmation_before_loading(
+    monkeypatch, capsys
+):
+    def reject_load(*args, **kwargs):
+        raise AssertionError("test export loaded input before confirmation")
+
+    monkeypatch.setattr(baseline, "load_config", reject_load)
+    monkeypatch.setattr(baseline, "load_clinc150", reject_load)
+    monkeypatch.setattr(joblib, "load", reject_load)
+    monkeypatch.setattr(
+        sys, "argv", ["train_baseline", "--mode", "export", "--split", "test"]
+    )
+
+    with pytest.raises(SystemExit) as exc_info:
+        baseline.main()
+
+    assert exc_info.value.code == 2
+    error_output = capsys.readouterr().err
+    assert "--confirm-test-frozen" in error_output
+    assert "M3 freezes validation OOD thresholds" in error_output
+
+
+def test_test_export_succeeds_with_confirmation(
+    prepared_data, config, monkeypatch, tmp_path
+):
+    pipeline, train_time = baseline.train_baseline(prepared_data, config)
+    monkeypatch.setattr(baseline, "_PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(baseline, "_MODEL_PATH", tmp_path / "baseline.joblib")
+    monkeypatch.setattr(baseline, "_RESULTS_DIR", tmp_path / "results")
+    monkeypatch.setattr(baseline, "load_config", lambda: config)
+    monkeypatch.setattr(baseline, "load_clinc150", lambda: prepared_data)
+    baseline.save_results(pipeline, prepared_data, config, train_time)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_baseline",
+            "--mode",
+            "export",
+            "--split",
+            "test",
+            "--confirm-test-frozen",
+        ],
+    )
+
+    baseline.main()
+
+    metadata = json.loads((tmp_path / "results" / "baseline_metadata.json").read_text())
+    assert metadata["exports"]["test"]["n_rows"] == 3
+
+
+@pytest.mark.parametrize("mode", ["eval-test", "export"])
+def test_mismatched_checkpoint_leaves_records_and_exports_unchanged(
+    mode, prepared_data, config, monkeypatch, tmp_path
+):
+    model_path = tmp_path / "models" / "baseline.joblib"
+    results_dir = tmp_path / "results"
+    monkeypatch.setattr(baseline, "_PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(baseline, "_MODEL_PATH", model_path)
+    monkeypatch.setattr(baseline, "_RESULTS_DIR", results_dir)
+    monkeypatch.setattr(baseline, "load_config", lambda: config)
+    monkeypatch.setattr(baseline, "load_clinc150", lambda: prepared_data)
+
+    first_pipeline, train_time = baseline.train_baseline(prepared_data, config)
+    baseline.save_results(first_pipeline, prepared_data, config, train_time)
+    second_config = {**config, "random_seed": config["random_seed"] + 1}
+    second_pipeline, _ = baseline.train_baseline(prepared_data, second_config)
+    joblib.dump(second_pipeline, model_path)
+
+    metadata_path = results_dir / "baseline_metadata.json"
+    metrics_path = results_dir / "baseline_metrics.json"
+    validation_csv = results_dir / "baseline_val_predictions.csv"
+    before = {
+        path: path.read_bytes()
+        for path in (metadata_path, metrics_path, validation_csv)
+    }
+    arguments = ["train_baseline", "--mode", mode]
+    if mode == "export":
+        arguments.extend(["--split", "validation"])
+    monkeypatch.setattr(sys, "argv", arguments)
+
+    with pytest.raises(RuntimeError, match="checkpoint SHA-256"):
+        baseline.main()
+
+    assert {path: path.read_bytes() for path in before} == before
+
+
+def test_split_fingerprint_mismatch_fails_without_writing(
+    prepared_data, config, monkeypatch, tmp_path
+):
+    model_path = tmp_path / "models" / "baseline.joblib"
+    results_dir = tmp_path / "results"
+    prepared_data["fingerprints"] = {
+        "train": "train-original",
+        "validation": "validation-original",
+        "test": "test-original",
+    }
+    monkeypatch.setattr(baseline, "_PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(baseline, "_MODEL_PATH", model_path)
+    monkeypatch.setattr(baseline, "_RESULTS_DIR", results_dir)
+    monkeypatch.setattr(baseline, "load_config", lambda: config)
+    monkeypatch.setattr(baseline, "load_clinc150", lambda: prepared_data)
+    pipeline, train_time = baseline.train_baseline(prepared_data, config)
+    baseline.save_results(pipeline, prepared_data, config, train_time)
+    metadata_path = results_dir / "baseline_metadata.json"
+    metrics_path = results_dir / "baseline_metrics.json"
+    before = {path: path.read_bytes() for path in (metadata_path, metrics_path)}
+    prepared_data["fingerprints"]["validation"] = "validation-changed"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["train_baseline", "--mode", "export", "--split", "validation"],
+    )
+
+    with pytest.raises(RuntimeError, match="fingerprint for validation"):
+        baseline.main()
+
+    assert {path: path.read_bytes() for path in before} == before
+
+
+def test_export_preserves_training_git_commit(
+    prepared_data, config, monkeypatch, tmp_path
+):
+    model_path = tmp_path / "models" / "baseline.joblib"
+    results_dir = tmp_path / "results"
+    monkeypatch.setattr(baseline, "_PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(baseline, "_MODEL_PATH", model_path)
+    monkeypatch.setattr(baseline, "_RESULTS_DIR", results_dir)
+    monkeypatch.setattr(baseline, "git_commit_hash", lambda: "training-commit")
+    pipeline, train_time = baseline.train_baseline(prepared_data, config)
+    baseline.save_results(pipeline, prepared_data, config, train_time)
+    monkeypatch.setattr(baseline, "git_commit_hash", lambda: "export-commit")
+    monkeypatch.setattr(baseline, "load_config", lambda: config)
+    monkeypatch.setattr(baseline, "load_clinc150", lambda: prepared_data)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["train_baseline", "--mode", "export", "--split", "validation"],
+    )
+
+    baseline.main()
+
+    metadata = json.loads((results_dir / "baseline_metadata.json").read_text())
+    assert metadata["git_commit"] == "training-commit"
+    assert metadata["exports"]["validation"]["export_git_commit"] == "export-commit"
+
+    monkeypatch.setattr(
+        sys, "argv", ["train_baseline", "--mode", "eval-test"]
+    )
+    baseline.main()
+
+    metadata = json.loads((results_dir / "baseline_metadata.json").read_text())
+    assert metadata["git_commit"] == "training-commit"
+    assert (
+        metadata["known_test_evaluation"]["evaluation_git_commit"]
+        == "export-commit"
+    )

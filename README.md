@@ -62,7 +62,7 @@ Exporting the full 5,500-row test split (4,500 known-intent and 1,000 OOS sample
 gated step. Run this only after M3 has frozen OOD thresholds using the validation split:
 
 ```bash
-python -m src.train_baseline --mode export --split test
+python -m src.train_baseline --mode export --split test --confirm-test-frozen
 ```
 
 ## Loading and Predicting

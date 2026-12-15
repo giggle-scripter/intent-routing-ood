@@ -110,6 +110,30 @@ def checkpoint_sha256():
     return digest.hexdigest()
 
 
+def verify_checkpoint_and_dataset(metadata, data):
+    actual_sha256 = checkpoint_sha256()
+    if (
+        "checkpoint_sha256" in metadata
+        and metadata["checkpoint_sha256"] != actual_sha256
+    ):
+        raise RuntimeError("checkpoint SHA-256 does not match baseline metadata")
+
+    recorded_dataset = metadata.get("dataset", {})
+    for metadata_key, data_key in (("name", "dataset_name"), ("config", "dataset_config")):
+        recorded_value = recorded_dataset.get(metadata_key)
+        if recorded_value is not None and recorded_value != data[data_key]:
+            raise RuntimeError(f"dataset {metadata_key} does not match baseline metadata")
+
+    recorded_fingerprints = recorded_dataset.get("split_fingerprints", {})
+    for split_name, fingerprint in recorded_fingerprints.items():
+        if data["fingerprints"].get(split_name) != fingerprint:
+            raise RuntimeError(
+                f"dataset fingerprint for {split_name} does not match baseline metadata"
+            )
+
+    return actual_sha256
+
+
 def git_commit_hash():
     try:
         result = subprocess.run(
@@ -260,17 +284,23 @@ def main():
     parser = argparse.ArgumentParser(description="Train or export the baseline model")
     parser.add_argument("--mode", choices=("train", "export", "eval-test"), default="train")
     parser.add_argument("--split", choices=("validation", "test"), default="validation")
+    parser.add_argument("--confirm-test-frozen", action="store_true")
     args = parser.parse_args()
+    if args.mode == "export" and args.split == "test" and not args.confirm_test_frozen:
+        parser.error(
+            "test export requires --confirm-test-frozen after M3 freezes validation OOD thresholds"
+        )
 
     config = load_config()
     data = load_clinc150()
 
     if args.mode in ("export", "eval-test"):
+        metadata = load_export_metadata()
+        actual_sha256 = verify_checkpoint_and_dataset(metadata, data)
         pipeline = joblib.load(_MODEL_PATH)
         if args.mode == "eval-test":
             test_known = get_known_split(data, "test")
             metrics = evaluate_classifier(pipeline, test_known)
-            actual_sha256 = checkpoint_sha256()
             metrics["checkpoint_sha256"] = actual_sha256
             metrics_path = _RESULTS_DIR / "baseline_metrics.json"
             if metrics_path.exists():
@@ -287,11 +317,19 @@ def main():
                 json.dump(all_metrics, output_file, indent=2)
                 output_file.write("\n")
 
-            metadata = load_export_metadata()
-            metadata["checkpoint_sha256"] = actual_sha256
+            metadata.setdefault("checkpoint_sha256", actual_sha256)
+            metadata.setdefault(
+                "dataset",
+                {
+                    "name": data["dataset_name"],
+                    "config": data["dataset_config"],
+                    "split_fingerprints": data["fingerprints"],
+                },
+            )
             metadata["known_test_evaluation"] = {
                 **metrics,
                 "evaluation_date": all_metrics["evaluation_date"],
+                "evaluation_git_commit": git_commit_hash(),
             }
             save_metadata(metadata)
             print(
@@ -300,20 +338,14 @@ def main():
             )
             return
 
-        actual_sha256 = checkpoint_sha256()
-        metadata = load_export_metadata()
-        recorded_sha256 = metadata.get("checkpoint_sha256")
-        if recorded_sha256 and recorded_sha256 != actual_sha256:
-            raise RuntimeError("checkpoint SHA-256 does not match baseline metadata")
-        metadata["checkpoint_sha256"] = actual_sha256
-        metadata["git_commit"] = git_commit_hash()
-        metadata.setdefault("dataset", {})
-        metadata["dataset"].update(
+        metadata.setdefault("checkpoint_sha256", actual_sha256)
+        metadata.setdefault(
+            "dataset",
             {
                 "name": data["dataset_name"],
                 "config": data["dataset_config"],
                 "split_fingerprints": data["fingerprints"],
-            }
+            },
         )
         metadata["class_order"] = pipeline.named_steps["classifier"].classes_.tolist()
 
@@ -325,6 +357,7 @@ def main():
             "npz": relative_artifact_path(_RESULTS_DIR / f"baseline_{prefix}_outputs.npz"),
             "n_rows": row_count,
             "checkpoint_sha256": actual_sha256,
+            "export_git_commit": git_commit_hash(),
         }
         save_metadata(metadata)
         print(
