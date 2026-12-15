@@ -165,6 +165,17 @@ not an additional tuning step.
 | `artifacts/` | Local models, experiment results, and figures. |
 | `tests/` | Unit tests for data loading and baseline behavior. |
 
+## DistilBERT Quick Start
+
+Install the deep-learning dependencies using the [DistilBERT setup guide](docs/distilbert.md#deep-learning-setup).
+From the project root in PowerShell, run the following commands to train and export validation predictions.
+
+```powershell
+$python = '.\.venv\Scripts\python.exe'
+& $python -m src.train_transformer --config configs/distilbert.yaml
+& $python -m src.train_transformer --mode export --model-dir artifacts/models/distilbert --split validation --results-dir artifacts/results
+```
+
 ## Current Status and Next Steps
 
 The CLINC150 loader, EDA, TF-IDF + Logistic Regression baseline, validation outputs, synthetic

@@ -67,10 +67,11 @@ def evaluate_classifier(pipeline, frame):
     }
 
 
-def build_split_predictions(pipeline, frame, split_name, metadata):
+def build_split_predictions(pipeline, frame, split_name, metadata, *, probs=None):
     # map probability columns back to original label ids
     clf = pipeline.named_steps["classifier"]
-    probs = pipeline.predict_proba(frame["text"])
+    if probs is None:
+        probs = pipeline.predict_proba(frame["text"])
     preds = clf.classes_[np.argmax(probs, axis=1)]
     id_to_name = metadata["label_id_to_name"]
 
@@ -168,8 +169,8 @@ def export_split(pipeline, data, split_name):
         raise ValueError("split must be 'validation' or 'test'")
 
     frame = data["splits"][split_name]
-    preds = build_split_predictions(pipeline, frame, split_name, data["metadata"])
     probs = pipeline.predict_proba(frame["text"])
+    preds = build_split_predictions(pipeline, frame, split_name, data["metadata"], probs=probs)
     clf = pipeline.named_steps["classifier"]
 
     prefix = "val" if split_name == "validation" else "test"
