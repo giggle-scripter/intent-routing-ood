@@ -7,7 +7,8 @@
   "test": {
     "n_samples": 4500,
     "accuracy": 0.8893333333333333,
-    "macro_f1": 0.8883183672063039
+    "macro_f1": 0.8883183672063039,
+    "checkpoint_sha256": "5b88406b8da2df9e8244a2d7b3a7cd5f13a026431d51b7e0b8c553a67ebedfef"
   },
   "evaluation_date": "2026-12-14",
   "test_evaluation_note": "Known-only test metrics; evaluated separately, not used to tune the model."

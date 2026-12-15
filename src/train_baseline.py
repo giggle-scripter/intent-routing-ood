@@ -173,14 +173,24 @@ def save_results(pipeline, data, config, training_time_seconds):
     val_known = get_known_split(data, "validation")
     metrics = {"validation": evaluate_classifier(pipeline, val_known)}
     metrics_path = _RESULTS_DIR / "baseline_metrics.json"
-    if metrics_path.exists():
-        with metrics_path.open(encoding="utf-8") as metrics_file:
-            existing = json.load(metrics_file)
-        if "test" in existing:
-            metrics["test"] = existing["test"]
+    metadata = load_export_metadata()
+    previous_sha256 = metadata.get("checkpoint_sha256")
 
     joblib.dump(pipeline, _MODEL_PATH)
     sha256 = checkpoint_sha256()
+
+    if metrics_path.exists():
+        with metrics_path.open(encoding="utf-8") as metrics_file:
+            existing = json.load(metrics_file)
+        if (
+            previous_sha256 == sha256
+            and existing.get("test", {}).get("checkpoint_sha256") == sha256
+        ):
+            metrics["test"] = existing["test"]
+            for key in ("evaluation_date", "test_evaluation_note"):
+                if key in existing:
+                    metrics[key] = existing[key]
+
     with metrics_path.open("w", encoding="utf-8") as output_file:
         json.dump(metrics, output_file, indent=2)
         output_file.write("\n")
@@ -188,7 +198,22 @@ def save_results(pipeline, data, config, training_time_seconds):
     export_split(pipeline, data, "validation")
 
     clf = pipeline.named_steps["classifier"]
-    metadata = load_export_metadata()
+    exports = metadata.get("exports", {})
+    if previous_sha256 != sha256:
+        exports = {}
+        metadata.pop("known_test_evaluation", None)
+    else:
+        exports = {
+            split_name: export
+            for split_name, export in exports.items()
+            if export.get("checkpoint_sha256") == sha256
+        }
+    exports["validation"] = {
+        "csv": relative_artifact_path(_RESULTS_DIR / "baseline_val_predictions.csv"),
+        "npz": relative_artifact_path(_RESULTS_DIR / "baseline_val_outputs.npz"),
+        "n_rows": len(data["splits"]["validation"]),
+        "checkpoint_sha256": sha256,
+    }
     metadata.update(
         {
             "dataset": {
@@ -225,6 +250,7 @@ def save_results(pipeline, data, config, training_time_seconds):
             "test_outputs_path": relative_artifact_path(
                 _RESULTS_DIR / "baseline_test_outputs.npz"
             ),
+            "exports": exports,
         }
     )
     save_metadata(metadata)
@@ -244,6 +270,30 @@ def main():
         if args.mode == "eval-test":
             test_known = get_known_split(data, "test")
             metrics = evaluate_classifier(pipeline, test_known)
+            actual_sha256 = checkpoint_sha256()
+            metrics["checkpoint_sha256"] = actual_sha256
+            metrics_path = _RESULTS_DIR / "baseline_metrics.json"
+            if metrics_path.exists():
+                with metrics_path.open(encoding="utf-8") as metrics_file:
+                    all_metrics = json.load(metrics_file)
+            else:
+                all_metrics = {}
+            all_metrics["test"] = metrics
+            all_metrics["evaluation_date"] = time.strftime("%Y-%m-%d")
+            all_metrics[
+                "test_evaluation_note"
+            ] = "Known-only test metrics; evaluated separately, not used to tune the model."
+            with metrics_path.open("w", encoding="utf-8") as output_file:
+                json.dump(all_metrics, output_file, indent=2)
+                output_file.write("\n")
+
+            metadata = load_export_metadata()
+            metadata["checkpoint_sha256"] = actual_sha256
+            metadata["known_test_evaluation"] = {
+                **metrics,
+                "evaluation_date": all_metrics["evaluation_date"],
+            }
+            save_metadata(metadata)
             print(
                 f"Test known: n={metrics['n_samples']}, "
                 f"accuracy={metrics['accuracy']:.4f}, macro_f1={metrics['macro_f1']:.4f}"

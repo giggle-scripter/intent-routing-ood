@@ -15,7 +15,9 @@ excluded from both TF-IDF fitting and classifier fitting. Validation metrics use
 known validation examples; validation predictions include all 3,100 rows, including 100 OOS
 examples, for the later OOD milestone. Test metrics use only the 4,500 known test examples.
 The test split is not used to tune the model. No OOD threshold or OOD metrics are implemented
-in this baseline.
+in this baseline. The frozen known-test evaluation uses the TF-IDF + LogisticRegression
+configuration in `configs/baseline.yaml` with `random_state=42`; its checkpoint SHA-256 is
+`5b88406b8da2df9e8244a2d7b3a7cd5f13a026431d51b7e0b8c553a67ebedfef`.
 
 ## Environment and Training
 
@@ -28,7 +30,6 @@ python -m pip install -r requirements.txt
 python -m pip install -r requirements-dev.txt
 python -m src.train_baseline --mode train
 python -m src.train_baseline --mode export --split validation
-python -m src.train_baseline --mode export --split test
 python -m src.train_baseline --mode eval-test
 ```
 
@@ -46,11 +47,20 @@ Regression pipeline, evaluates validation known rows only, and writes:
 
 The default `train` command does not evaluate test. Export commands load the existing checkpoint,
 do not call `fit()`, and write only the requested split. The test export contains all 5,500 test
-rows and is not run as part of normal training or validation export.
+rows and is not part of the routine workflow.
 
 TF-IDF settings are in `configs/baseline.yaml`: lowercase text, unigram/bigram features,
 `min_df=2`, up to 50,000 features, and sublinear term frequency. Logistic Regression uses
 `max_iter=2000`, the `lbfgs` solver, and random seed 42.
+
+## Final Full Test Export — Gated
+
+Exporting the full 5,500-row test split (4,500 known-intent and 1,000 OOS samples) is a final,
+gated step. Run this only after M3 has frozen OOD thresholds using the validation split:
+
+```bash
+python -m src.train_baseline --mode export --split test
+```
 
 ## Loading and Predicting
 
@@ -100,6 +110,7 @@ Results from the recorded run (Python 3.13.5, scikit-learn 1.10.0):
 
 The fit took about 4.01 seconds in that run; elapsed time depends on the machine. The known-only test metrics were evaluated on 2026-12-14 and were not used for tuning. Exact values,
 split fingerprints, and effective estimator parameters are recorded in `artifacts/results/`.
+The known-only test score is bound to the frozen checkpoint SHA-256 documented above.
 
 ## Validation Error Analysis
 

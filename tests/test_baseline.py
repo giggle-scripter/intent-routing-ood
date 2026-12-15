@@ -310,3 +310,54 @@ def test_default_train_mode_does_not_eval_test(prepared_data, config, monkeypatc
     baseline.main()
 
     assert calls == ["save"]
+
+
+def test_retraining_invalidates_test_metrics_and_old_exports(
+    prepared_data, config, monkeypatch, tmp_path
+):
+    model_path = tmp_path / "models" / "baseline.joblib"
+    results_dir = tmp_path / "results"
+    monkeypatch.setattr(baseline, "_PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(baseline, "_MODEL_PATH", model_path)
+    monkeypatch.setattr(baseline, "_RESULTS_DIR", results_dir)
+    monkeypatch.setattr(baseline, "load_config", lambda: config)
+    monkeypatch.setattr(baseline, "load_clinc150", lambda: prepared_data)
+
+    first_pipeline, first_train_time = baseline.train_baseline(prepared_data, config)
+    baseline.save_results(first_pipeline, prepared_data, config, first_train_time)
+    first_sha256 = baseline.checkpoint_sha256()
+
+    monkeypatch.setattr(sys, "argv", ["train_baseline", "--mode", "eval-test"])
+    baseline.main()
+    test_metrics = json.loads((results_dir / "baseline_metrics.json").read_text())[
+        "test"
+    ]
+    assert test_metrics["checkpoint_sha256"] == first_sha256
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["train_baseline", "--mode", "export", "--split", "test"],
+    )
+    baseline.main()
+    old_metadata = json.loads((results_dir / "baseline_metadata.json").read_text())
+    assert old_metadata["exports"]["test"]["checkpoint_sha256"] == first_sha256
+
+    retrained_config = {**config, "random_seed": config["random_seed"] + 1}
+    second_pipeline, second_train_time = baseline.train_baseline(
+        prepared_data, retrained_config
+    )
+    baseline.save_results(
+        second_pipeline, prepared_data, retrained_config, second_train_time
+    )
+    second_sha256 = baseline.checkpoint_sha256()
+
+    new_metrics = json.loads((results_dir / "baseline_metrics.json").read_text())
+    new_metadata = json.loads((results_dir / "baseline_metadata.json").read_text())
+    assert second_sha256 != first_sha256
+    assert "test" not in new_metrics
+    assert "evaluation_date" not in new_metrics
+    assert "known_test_evaluation" not in new_metadata
+    assert new_metadata["checkpoint_sha256"] == second_sha256
+    assert set(new_metadata["exports"]) == {"validation"}
+    assert new_metadata["exports"]["validation"]["checkpoint_sha256"] == second_sha256
