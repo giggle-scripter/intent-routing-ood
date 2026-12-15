@@ -13,6 +13,7 @@ tfidf:
 classifier:
   type: logistic_regression
   max_iter: 2000
+  solver: lbfgs
 
 ood:
   score: max_probability

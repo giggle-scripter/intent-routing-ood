@@ -31,6 +31,8 @@ data/processed/*
 # Model artifacts
 artifacts/models/*
 !artifacts/models/.gitkeep
+artifacts/results/*_predictions.csv
+artifacts/results/*_outputs.npz
 
 *.pt
 *.pth
