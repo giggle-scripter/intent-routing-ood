@@ -1,0 +1,6 @@
+# CUDA build (installed locally as torch==2.11.0+cu128):
+#   pip install torch --index-url https://download.pytorch.org/whl/cu128
+# CPU users: install the default PyPI wheel without --index-url.
+torch==2.11.0
+transformers==5.27.1
+accelerate==1.16.0

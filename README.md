@@ -54,6 +54,18 @@ If the Windows launcher cannot find your pyenv-win installation, check that
 `& (pyenv which python) --version` reports Python 3.13. Use
 `& (pyenv which python) -m venv .venv` for the first step.
 
+## DistilBERT Intent Classifier
+
+Fine-tune DistilBERT (`distilbert/distilbert-base-uncased`) on the 150 known CLINC150 intents and export validation predictions:
+
+```powershell
+.\.venv\Scripts\python.exe -m src.train_transformer --config configs/distilbert.yaml
+.\.venv\Scripts\python.exe -m src.train_transformer --mode export --model-dir artifacts/models/distilbert --split validation --results-dir artifacts/results
+```
+
+Validation result (known intents, `n = 3,000`, `lr = 3e-5`, best epoch 5): **accuracy `0.9620`**, **macro F1 `0.9618`**.
+See [DistilBERT documentation](docs/distilbert.md) for deep-learning setup, inference usage, label-mapping rules, output contract, error analysis, and test-export guardrails.
+
 ## Current Status
 
 Project structure initialized. The CLINC150 data loader and its validation tests are implemented.
