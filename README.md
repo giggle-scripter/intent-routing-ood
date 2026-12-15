@@ -35,6 +35,9 @@ python -m src.train_baseline --mode eval-test
 
 In Windows PowerShell, create and activate the environment with `py -3.13 -m venv .venv` and
 `.\.venv\Scripts\Activate.ps1`, then run the same pip install and training commands.
+If the Windows launcher cannot find a pyenv-win installation, check that
+`& (pyenv which python) --version` reports Python 3.13 and use
+`& (pyenv which python) -m venv .venv` to create the environment.
 Training loads the shared dataset through `src.data`, fits the configured TF-IDF + Logistic
 Regression pipeline, evaluates validation known rows only, and writes:
 
@@ -164,6 +167,13 @@ not an additional tuning step.
 
 ## Current Status and Next Steps
 
-The CLINC150 loader, EDA, TF-IDF + Logistic Regression baseline, validation outputs, and
-synthetic unit tests are complete. Next: implement validation-selected OOD detection, then compare
-with a fine-tuned DistilBERT model and conduct the final error analysis.
+The CLINC150 loader, EDA, TF-IDF + Logistic Regression baseline, validation outputs, synthetic
+tests, and DistilBERT validation run are complete. The DistilBERT classifier uses
+`distilbert/distilbert-base-uncased` on the 150 known intents; its validation result is accuracy
+`0.9620` and macro F1 `0.9618` for 3,000 known examples (`lr=3e-5`, best epoch 5). See
+[DistilBERT documentation](docs/distilbert.md) for setup, inference, output contract, and
+evaluation guardrails.
+
+Next: implement confidence-based OOD detection with thresholds selected on validation, compare
+the models, then conduct final error analysis and integrate the inference/demo flow. The full
+test export remains gated until M3 has frozen OOD thresholds on validation.
