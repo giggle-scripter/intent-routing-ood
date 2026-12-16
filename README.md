@@ -176,6 +176,83 @@ $python = '.\.venv\Scripts\python.exe'
 & $python -m src.train_transformer --mode export --model-dir artifacts/models/distilbert --split validation --results-dir artifacts/results
 ```
 
+## OOD Detection
+
+M3-A provides a shared evaluator for the baseline and DistilBERT prediction artifacts. It uses
+MSP (`1 - max_probability`), normalized entropy, or probability margin. Higher scores indicate
+OOD, and a score at or above its threshold is rejected. Each threshold maximizes OOD F1 on
+the full validation split. For a tie, prefer lower known rejection, then a higher threshold.
+The active settings are in [configs/ood.yaml](configs/ood.yaml). The legacy `ood` block in
+`configs/baseline.yaml` remains for classifier compatibility.
+
+### Verify M3-A locally
+
+Run from the project root in Windows PowerShell. The SciPy declaration supports scalar temperature
+optimization. The M3-A tests use synthetic artifacts and can run with the classical dependencies.
+
+```powershell
+git status
+git diff --stat
+git diff
+git ls-files --others --exclude-standard
+
+$python = '.\.venv\Scripts\python.exe'
+& $python --version
+& $python -m pip install -r requirements.txt
+& $python -m pip check
+& $python -m compileall src
+& $python -m ruff check src tests
+& $python -m pytest -q
+& $python -m src.evaluate_ood --help
+```
+
+### Fit on validation when classifier artifacts are ready
+
+M3-A can be reviewed before either classifier handoff. For an official run, place each
+classifier's validation CSV, NPZ and metadata in `artifacts/results/`. The CSV and NPZ must use
+the same rows in original order. Baseline NPZ requires `sample_ids`, `class_ids` and
+`probabilities`. DistilBERT also requires raw `logits`. The evaluator hashes the matching local
+checkpoint file at `artifacts/models/baseline.joblib` or
+`artifacts/models/distilbert/model.safetensors`. Alternate paths can be passed via `--csv`,
+`--npz`, `--metadata`, and `--checkpoint`.
+
+```powershell
+& $python -m src.evaluate_ood --model baseline --mode fit
+& $python -m src.evaluate_ood --model distilbert --mode fit --temperature-scaling
+```
+
+The CLI checks the original texts and labels against the shared CLINC150 `plus` loader. It
+matches checkpoint SHA-256, class order, and dataset fingerprints. The baseline metadata must
+include its validation export record. For DistilBERT metadata without per-split export records,
+use the CSV/NPZ and checkpoint together from the same trusted handoff. Matching the checkpoint
+hash and the data schema alone cannot prove which checkpoint generated an arbitrary NPZ.
+
+Raw MSP, entropy, and margin each get their own threshold. `--temperature-scaling` fits a positive
+temperature by minimizing NLL on the 3,000 known validation rows, applies it to the full 3,100
+rows, and fits a separate calibrated MSP threshold. The frozen config records calibration status
+and known-only NLL/ECE. A failed optimizer is reported without a calibrated detector entry.
+
+Fit writes `{model}_ood_config.json`, `{model}_ood_validation_metrics.json`,
+`{model}_ood_validation_predictions.csv`, and `{model}_ood_threshold_sweep.csv`. Sample-level CSV
+files are Git-ignored. The reusable plot helpers return Matplotlib axes for use in M3-B and M3-C.
+
+### Later, evaluate frozen settings
+
+After both validation experiments are complete and the team has frozen checkpoints, methods,
+temperature and thresholds, obtain the full 5,500-row test CSV/NPZ for each model. Use the same
+checkpoint as validation and the matching metadata. Baseline metadata must include a test export
+record. The test operation reads the frozen config and writes separate test metrics and
+predictions without fitting. Use `--frozen-config` to point to a reviewed JSON at another path.
+
+```powershell
+& $python -m src.evaluate_ood --model baseline --mode evaluate --confirm-test-frozen
+& $python -m src.evaluate_ood --model distilbert --mode evaluate --confirm-test-frozen
+```
+
+Test writes `{model}_ood_test_metrics.json` and `{model}_ood_test_predictions.csv`. Metrics
+include binary OOD detection and end-to-end intent routing. Undefined values such as accepted-known
+accuracy when no known query is accepted are stored as JSON `null`.
+
 ## Current Status and Next Steps
 
 The CLINC150 loader, EDA, TF-IDF + Logistic Regression baseline, validation outputs, synthetic
@@ -185,6 +262,7 @@ tests, and DistilBERT validation run are complete. The DistilBERT classifier use
 [DistilBERT documentation](docs/distilbert.md) for setup, inference, output contract, and
 evaluation guardrails.
 
-Next: implement confidence-based OOD detection with thresholds selected on validation, compare
-the models, then conduct final error analysis and integrate the inference/demo flow. The full
-test export remains gated until M3 has frozen OOD thresholds on validation.
+The shared OOD Core (M3-A) provides validation fitting and frozen test evaluation. Next, run the
+baseline and DistilBERT OOD validation experiments, then compare the models, conduct final error
+analysis, and integrate the inference/demo flow. Full test export remains gated until M3 has frozen
+OOD thresholds on validation.
