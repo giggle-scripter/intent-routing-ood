@@ -216,25 +216,55 @@ checkpoint file at `artifacts/models/baseline.joblib` or
 `artifacts/models/distilbert/model.safetensors`. Alternate paths can be passed via `--csv`,
 `--npz`, `--metadata`, and `--checkpoint`.
 
-```powershell
-& $python -m src.evaluate_ood --model baseline --mode fit
-& $python -m src.evaluate_ood --model distilbert --mode fit --temperature-scaling
-```
-
 The CLI checks the original texts and labels against the shared CLINC150 `plus` loader. It
 matches checkpoint SHA-256, class order, and dataset fingerprints. The baseline metadata must
 include its validation export record. For DistilBERT metadata without per-split export records,
 use the CSV/NPZ and checkpoint together from the same trusted handoff. Matching the checkpoint
 hash and the data schema alone cannot prove which checkpoint generated an arbitrary NPZ.
 
-Raw MSP, entropy, and margin each get their own threshold. `--temperature-scaling` fits a positive
-temperature by minimizing NLL on the 3,000 known validation rows, applies it to the full 3,100
-rows, and fits a separate calibrated MSP threshold. The frozen config records calibration status
-and known-only NLL/ECE. A failed optimizer is reported without a calibrated detector entry.
+Raw MSP, entropy, and margin each get their own threshold. For DistilBERT, `--temperature-scaling`
+fits a positive temperature by minimizing NLL on the 3,000 known validation rows, applies it to
+the full 3,100 rows, and fits a separate calibrated MSP threshold. The frozen config records
+calibration status and known-only NLL/ECE. A failed optimizer is reported without a calibrated
+detector entry.
 
 Fit writes `{model}_ood_config.json`, `{model}_ood_validation_metrics.json`,
 `{model}_ood_validation_predictions.csv`, and `{model}_ood_threshold_sweep.csv`. Sample-level CSV
 files are Git-ignored. The reusable plot helpers return Matplotlib axes for use in M3-B and M3-C.
+
+### M3-B baseline validation
+
+Use the trusted M2 handoff. Keep `baseline.joblib` under `artifacts/models/` and keep
+`baseline_metrics.json`, `baseline_metadata.json`, `baseline_val_predictions.csv`, and
+`baseline_val_outputs.npz` together under `artifacts/results/`. Verification requires all 3,100
+original validation rows, confirms the local checkpoint SHA-256 against the export metadata,
+and compares the known-only accuracy and macro F1 against M2. The evaluator reads the exported
+probabilities and hashes the checkpoint file without deserializing it.
+
+```powershell
+$python = '.\.venv\Scripts\python.exe'
+& $python -m src.evaluate_ood --model baseline --mode verify
+& $python -m src.evaluate_ood --model baseline --mode fit
+Get-Content artifacts/results/baseline_ood_validation_metrics.json
+Get-Content artifacts/results/baseline_ood_config.json
+Import-Csv artifacts/results/baseline_ood_validation_errors.csv | Group-Object method,error_type
+```
+
+Run `fit` after `verify` succeeds. The report includes B-Closed (accept all), B-MSP, B-Entropy,
+and B-Margin. MSP stays the reference. The best validation method is selected by OOD F1, then
+lower known rejection rate, then MSP, entropy, margin in that order. Each scored method keeps
+its own threshold in the frozen JSON. B-Closed has no threshold, score, or ranking metrics.
+
+`fit` also writes five `baseline_ood_*.png` figures under `artifacts/figures/` and an ignored
+sample-level error CSV. The plots cover score distributions, ROC, precision-recall, threshold
+sweeps, and the MSP confusion matrix. The error CSV keeps up to five examples per group and
+scored method. Cases classified correctly but rejected also count toward known rejections.
+
+For DistilBERT validation, the shared evaluator still accepts the following command.
+
+```powershell
+& $python -m src.evaluate_ood --model distilbert --mode fit --temperature-scaling
+```
 
 ### Later, evaluate frozen settings
 
@@ -243,6 +273,17 @@ temperature and thresholds, obtain the full 5,500-row test CSV/NPZ for each mode
 checkpoint as validation and the matching metadata. Baseline metadata must include a test export
 record. The test operation reads the frozen config and writes separate test metrics and
 predictions without fitting. Use `--frozen-config` to point to a reviewed JSON at another path.
+
+For the baseline, verify the trusted checkpoint against the frozen config before exporting
+the full test split. The M2 exporter adds test provenance to its metadata and preserves its
+historical known-only test metrics. Keep those metrics separate from the full OOD test report.
+
+```powershell
+$frozen = Get-Content -Raw artifacts/results/baseline_ood_config.json | ConvertFrom-Json
+$checkpoint = Get-FileHash artifacts/models/baseline.joblib -Algorithm SHA256
+if ($checkpoint.Hash -ine $frozen.checkpoint_sha256) { throw 'Frozen checkpoint mismatch' }
+& $python -m src.train_baseline --mode export --split test --confirm-test-frozen
+```
 
 ```powershell
 & $python -m src.evaluate_ood --model baseline --mode evaluate --confirm-test-frozen

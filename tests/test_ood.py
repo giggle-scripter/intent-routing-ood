@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 from src import evaluate_ood as ood
+from src.baseline_ood import select_best_baseline_method, select_validation_errors
 from src.calibration import apply_temperature
 from src.ood_artifacts import PREDICTION_COLUMNS, load_predictions
 
@@ -268,14 +269,28 @@ def test_frozen_threshold_and_evaluation_do_not_refit(tmp_path, monkeypatch):
     ood._save_result(path, frozen)
     saved = json.loads(path.read_text(encoding="utf-8"))
     assert saved["detectors"] == frozen["detectors"]
-    assert set(rows["method"]) == set(sweep["method"]) == {"msp", "entropy", "margin"}
+    assert validation.logits is None
+    assert set(sweep["method"]) == {"msp", "entropy", "margin"}
+    assert set(rows["method"]) == {"closed", "msp", "entropy", "margin"}
+    assert saved["reference_method"] == saved["best_validation_method"] == "msp"
+    closed = saved["detectors"]["closed"]
+    closed_metrics = closed["validation_metrics"]["ood"]
+    assert closed["threshold"] is None
+    assert closed_metrics["tn"] == closed_metrics["fn"] == 2
+    assert closed_metrics["tp"] == closed_metrics["fp"] == 0
+    assert closed_metrics["auroc"] is closed_metrics["aupr_out"] is None
     select = Mock(side_effect=AssertionError("test must not select a threshold"))
     fit = Mock(side_effect=AssertionError("test must not fit a temperature"))
     monkeypatch.setattr(ood, "select_threshold", select)
     monkeypatch.setattr(ood, "fit_temperature", fit)
     summary, predictions = ood.evaluate_detector(test, saved)
-    assert len(predictions) == 12
+    assert len(predictions) == 16
     assert set(predictions["split"]) == {"test"}
+    closed_rows = predictions.loc[predictions["method"].eq("closed")]
+    assert not closed_rows["predicted_ood"].any()
+    assert closed_rows["final_label"].equals(closed_rows["predicted_label"])
+    assert closed_rows[["ood_score", "threshold"]].isna().all().all()
+    assert summary["best_validation_method"] == "msp"
     assert summary["detectors"]["msp"]["threshold"] == frozen["detectors"]["msp"]["threshold"]
     select.assert_not_called()
     fit.assert_not_called()
@@ -283,6 +298,62 @@ def test_frozen_threshold_and_evaluation_do_not_refit(tmp_path, monkeypatch):
         ood.evaluate_detector(replace(test, checkpoint_sha256="f" * 64), saved)
     with pytest.raises(ValueError, match="frozen dataset"):
         ood.evaluate_detector(replace(test, dataset={**test.dataset, "config": "different"}), saved)
+
+
+def test_baseline_method_selection_uses_f1_then_rejection_then_fixed_order():
+    def detector(f1, rejection):
+        return {"validation_metrics": {"ood": {"ood_f1": f1, "known_rejection_rate": rejection}}}
+
+    detectors = {
+        "margin": detector(0.7, 0.01),
+        "entropy": detector(0.7, 0.01),
+        "msp": detector(0.8, 0.02),
+    }
+    assert select_best_baseline_method(detectors) == "msp"
+    detectors["msp"] = detector(0.7, 0.02)
+    assert select_best_baseline_method(detectors) == "entropy"
+    detectors["msp"] = detector(0.7, 0.01)
+    assert select_best_baseline_method(detectors) == "msp"
+
+
+def test_baseline_verification_rejects_mismatched_m2_metrics(tmp_path):
+    validation = load_fixture(tmp_path)
+    metrics = {"validation": {"n_samples": 2, "accuracy": 1.0, "macro_f1": 0.5}}
+    with pytest.raises(ValueError, match="macro_f1 does not match"):
+        ood.verify_baseline_metrics(validation, metrics)
+    metrics["validation"]["n_samples"] = 4
+    with pytest.raises(ValueError, match="same known validation sample count"):
+        ood.verify_baseline_metrics(validation, metrics)
+
+
+def test_baseline_validation_error_examples_keep_text_and_break_ties_by_id():
+    rows = pd.DataFrame({
+        "split": "validation",
+        "sample_id": [4, 1, 2, 3, 0],
+        "method": "msp",
+        "is_ood": [False, False, True, False, False],
+        "predicted_ood": [True, True, False, False, False],
+        "true_label": [4, 9, OOS_ID, 9, 4],
+        "predicted_label": [4, 9, 9, 4, 4],
+        "raw_confidence": [0.55, 0.55, 0.93, 0.8, 0.9],
+        "ood_score": [0.45, 0.45, 0.07, 0.2, 0.1],
+        "threshold": 0.3,
+    })
+    source = rows[["split", "sample_id"]].assign(
+        text=["later ID", "  keep whitespace  ", "outside", "ambiguous", "correct"],
+        true_label_name=["four", "nine", "oos", "nine", "four"],
+        predicted_label_name=["four", "nine", "nine", "four", "four"],
+    )
+    errors = select_validation_errors(rows, source, limit=1)
+    assert errors.set_index("error_type")["sample_id"].to_dict() == {
+        "known_rejected": 1, "ood_accepted": 2, "correct_known_rejected": 1,
+        "accepted_known_misclassified": 3,
+    }
+    assert errors.iloc[0]["text"] == "  keep whitespace  "
+    assert errors.iloc[1]["true_label_name"] == "oos"
+    assert errors.iloc[3]["predicted_label_name"] == "four"
+    shuffled = select_validation_errors(rows.iloc[::-1], source, limit=1)
+    pd.testing.assert_frame_equal(errors, shuffled)
 
 
 def test_accept_all_threshold_round_trips_without_rounding(tmp_path):
@@ -325,12 +396,15 @@ def test_calibrated_workflow_fits_known_only_and_reuses_temperature(tmp_path, mo
         ood.evaluate_detector(test, tampered)
 
 
-def test_cli_writes_separate_validation_and_test_results(tmp_path, monkeypatch):
+def test_cli_writes_separate_validation_and_test_results(tmp_path, monkeypatch, capsys):
     sources = {
         split: write_artifacts(tmp_path, split) for split in ("validation", "test")
     }
     checkpoint = tmp_path / "checkpoint"
     checkpoint.write_bytes(CHECKPOINT_CONTENT)
+    m2_metrics = tmp_path / "baseline_metrics.json"
+    reported = {"n_samples": 2, "accuracy": 1.0, "macro_f1": 1.0}
+    m2_metrics.write_text(json.dumps({"validation": reported}), encoding="utf-8")
     results = tmp_path / "results"
     monkeypatch.setattr(ood, "load_clinc150", lambda: None)
     real_load = load_predictions
@@ -348,18 +422,41 @@ def test_cli_writes_separate_validation_and_test_results(tmp_path, monkeypatch):
             "--output-dir", str(results),
         ]
 
-    ood.main(cli("fit", "validation"))
+    baseline_metrics = ["--baseline-metrics", str(m2_metrics)]
+    ood.main([*cli("verify", "validation"), *baseline_metrics])
+    report = json.loads(capsys.readouterr().out)
+    assert report == {
+        "checkpoint_sha256": CHECKPOINT_HASH, "validation_rows": 4, "class_count": 2,
+        "known_validation": reported,
+    }
+    assert not results.exists()
+    ood.main([*cli("fit", "validation"), *baseline_metrics])
     frozen = results / "baseline_ood_config.json"
     contents = frozen.read_bytes()
     assert (results / "baseline_ood_threshold_sweep.csv").is_file()
-    assert (results / "baseline_ood_validation_metrics.json").is_file()
+    validation = json.loads((results / "baseline_ood_validation_metrics.json").read_text("utf-8"))
+    assert validation["known_validation"] == reported
+    assert validation["reference_method"] == validation["best_validation_method"] == "msp"
+    predictions = pd.read_csv(results / "baseline_ood_validation_predictions.csv")
+    assert set(predictions.columns) == {
+        "split", "sample_id", "method", "true_label", "predicted_label", "is_ood", "raw_confidence",
+        "ood_score", "threshold", "predicted_ood", "final_label",
+    }
+    errors = pd.read_csv(results / "baseline_ood_validation_errors.csv")
+    assert set(errors.columns) == {
+        "split", "sample_id", "method", "text", "true_label_name", "predicted_label_name",
+        "raw_confidence", "ood_score", "threshold", "error_type",
+    }
+    assert {path.stem for path in (tmp_path / "figures").glob("*.png")} == {
+        "baseline_ood_score_distribution", "baseline_ood_roc_curve", "baseline_ood_pr_curve",
+        "baseline_ood_threshold_sweep", "baseline_ood_confusion_matrix",
+    }
     ood.main([*cli("evaluate", "test"), "--confirm-test-frozen"])
     assert frozen.read_bytes() == contents
-    assert (results / "baseline_ood_validation_predictions.csv").is_file()
     assert (results / "baseline_ood_test_predictions.csv").is_file()
     summary = json.loads((results / "baseline_ood_test_metrics.json").read_text("utf-8"))
     assert summary["split"] == "test"
-    assert set(summary["detectors"]) == {"msp", "entropy", "margin"}
+    assert set(summary["detectors"]) == {"closed", "msp", "entropy", "margin"}
 
 
 def test_cli_blocks_test_before_loading_data(monkeypatch):
