@@ -1,4 +1,4 @@
-"""Read classifier artifacts and verify their alignment and provenance for OOD."""
+"""Kiểm tra CSV, NPZ và danh tính checkpoint trước khi đánh giá OOD."""
 
 import hashlib
 import json
@@ -37,7 +37,6 @@ class PredictionArtifacts:
 
 
 def read_json_object(path: str | Path) -> dict[str, Any]:
-    """Read a JSON mapping from an artifact or frozen configuration file."""
     with Path(path).open(encoding="utf-8") as handle:
         value = json.load(handle)
     if not isinstance(value, dict):
@@ -46,7 +45,7 @@ def read_json_object(path: str | Path) -> dict[str, Any]:
 
 
 def validate_probabilities(values: ArrayLike) -> NDArray[np.float64]:
-    """Validate a non-empty floating-point probability matrix and expose float64."""
+    """Kiểm tra ma trận xác suất và dùng float64 cho các phép tính OOD."""
     array = np.asarray(values)
     if (
         array.ndim != 2 or array.shape[0] == 0 or array.shape[1] < 2
@@ -159,7 +158,7 @@ def _verify_export_record(
 
 
 def validate_predictions(artifacts: PredictionArtifacts) -> None:
-    """Check the CSV/NPZ contract independently of CLINC150-specific sizes."""
+    """Kiểm tra CSV và NPZ, dùng được cả với fixture nhỏ."""
     frame, probs, class_ids = artifacts.frame, artifacts.probabilities, artifacts.class_ids
     if probs.shape != (len(frame), len(class_ids)):
         raise ValueError("probability shape must match CSV rows and class_ids columns")
@@ -208,7 +207,7 @@ def validate_predictions(artifacts: PredictionArtifacts) -> None:
 def validate_clinc150_predictions(
     artifacts: PredictionArtifacts, data: PreparedDataset, checkpoint_path: str | Path
 ) -> None:
-    """Verify official split coverage, dataset identity, and the local checkpoint's hash."""
+    """Đối chiếu cả split, fingerprint và hash checkpoint của lượt chạy chính thức."""
     expected_identity = {
         "name": data["dataset_name"],
         "config": data["dataset_config"],
@@ -255,7 +254,7 @@ def load_predictions(
     official_data: PreparedDataset | None = None,
     checkpoint_path: str | Path | None = None,
 ) -> PredictionArtifacts:
-    """Load prediction artifacts. Supply the shared dataset and weights for official checks."""
+    """Truyền dataset và checkpoint để đối chiếu đầy đủ trong lượt chạy chính thức."""
     if split not in _CLINC_COUNTS:
         raise ValueError("split must be validation or test")
     if official_data is not None:

@@ -1,4 +1,4 @@
-"""Fit OOD detectors on validation or evaluate their frozen parameters on test."""
+"""Fit detector trên validation và đánh giá test bằng cấu hình đã chốt."""
 
 import argparse
 import json
@@ -50,12 +50,10 @@ def _selection_protocol() -> dict[str, Any]:
 
 
 def msp_score(probabilities: ArrayLike) -> NDArray[np.float64]:
-    """Return one minus maximum class probability."""
     return 1.0 - validate_probabilities(probabilities).max(axis=1)
 
 
 def entropy_score(probabilities: ArrayLike) -> NDArray[np.float64]:
-    """Return predictive entropy normalized by log(number of classes)."""
     probs = validate_probabilities(probabilities)
     log_probs = np.zeros_like(probs)
     np.log(probs, out=log_probs, where=probs > 0)
@@ -64,14 +62,13 @@ def entropy_score(probabilities: ArrayLike) -> NDArray[np.float64]:
 
 
 def margin_score(probabilities: ArrayLike) -> NDArray[np.float64]:
-    """Return one minus the gap between the two largest probabilities."""
     probs = validate_probabilities(probabilities)
     top_two = np.partition(probs, -2, axis=1)[:, -2:]
     return 1.0 - (top_two[:, 1] - top_two[:, 0])
 
 
 def compute_ood_scores(probabilities: ArrayLike, method: str) -> NDArray[np.float64]:
-    """Compute a detector score where larger values indicate stronger OOD evidence."""
+    """Điểm càng cao thì mẫu càng có khả năng là OOD."""
     if method == "msp":
         return msp_score(probabilities)
     if method == "entropy":
@@ -103,7 +100,7 @@ def _ratio(numerator: int, denominator: int) -> float | None:
 
 
 def apply_threshold(scores: ArrayLike, threshold: float) -> NDArray[np.bool_]:
-    """Reject scores at or above the saved threshold, including exact equality."""
+    """Reject cả mẫu có score đúng bằng threshold."""
     if (
         isinstance(threshold, (bool, np.bool_))
         or not isinstance(threshold, (int, float, np.integer, np.floating))
@@ -122,7 +119,7 @@ def _fpr_target(value: float) -> float:
 def evaluate_ood(
     scores: ArrayLike, is_ood: ArrayLike, threshold: float, *, fpr_target: float = 0.95
 ) -> dict[str, int | float | None]:
-    """Measure OOD detection with OOD as the positive class."""
+    """Tính metric nhị phân với OOD là lớp dương."""
     target = _fpr_target(fpr_target)
     values = _score_vector(scores)
     truth = _boolean_vector(is_ood, len(values), "is_ood")
@@ -163,7 +160,7 @@ def _binary_metrics(
 def select_threshold(
     scores: ArrayLike, is_ood: ArrayLike, *, fpr_target: float = 0.95
 ) -> dict[str, Any]:
-    """Sweep exact score boundaries and maximize validation OOD F1."""
+    """Chọn ngưỡng có OOD F1 cao nhất, rồi ưu tiên ít reject nhầm known."""
     values = _score_vector(scores)
     truth = _boolean_vector(is_ood, len(values), "is_ood")
     n_ood = int(truth.sum())
@@ -175,7 +172,7 @@ def select_threshold(
     distinct, first = np.unique(values[order], return_index=True)
     thresholds = np.append(distinct, np.nextafter(distinct[-1], np.inf))
     first = np.append(first, len(values))
-    # The prefix before a threshold is accepted. Ties stay together on the rejected side.
+    # Mẫu trùng score với ngưỡng vẫn nằm phía reject.
     accepted_ood = np.append(0, np.cumsum(truth[order]))[first]
     fn, tn = accepted_ood, first - accepted_ood
     tp, fp = n_ood - fn, n_known - tn
@@ -204,7 +201,7 @@ def evaluate_routing(
     oos_label_id: int,
     class_ids: ArrayLike,
 ) -> dict[str, Any]:
-    """Calculate classification and routing metrics in original label-ID space."""
+    """Tính metric trên ID nhãn gốc, kể cả nhãn OOS sau reject."""
     truth, predictions, classes = map(np.asarray, (true_labels, predicted_labels, class_ids))
     if (
         truth.ndim != 1 or not truth.size or predictions.shape != truth.shape
@@ -240,7 +237,6 @@ def evaluate_routing(
 
 
 def load_config(path: str | Path = _DEFAULT_CONFIG) -> dict[str, Any]:
-    """Read the shared OOD settings used for validation fitting."""
     with Path(path).open(encoding="utf-8") as handle:
         config = yaml.safe_load(handle)
     if not isinstance(config, dict):
@@ -314,7 +310,7 @@ def _routing_outputs(
 
 
 def _closed_reference(artifacts: PredictionArtifacts) -> tuple[dict[str, Any], pd.DataFrame]:
-    """Measure the accept-all reference, which has no ranking score or threshold."""
+    """Closed nhận mọi mẫu nên không có ngưỡng hay metric xếp hạng."""
     routing, rows = _routing_outputs(artifacts, artifacts.probabilities, None, None)
     binary = _binary_metrics(rows["is_ood"].to_numpy(), rows["predicted_ood"].to_numpy())
     return {"ood": binary, "routing": routing}, rows
@@ -323,7 +319,6 @@ def _closed_reference(artifacts: PredictionArtifacts) -> tuple[dict[str, Any], p
 def verify_baseline_metrics(
     artifacts: PredictionArtifacts, m2_metrics: Mapping[str, Any]
 ) -> dict[str, float | int]:
-    """Compare known-validation classification metrics to the reported M2 results."""
     if artifacts.model != "baseline" or artifacts.split != "validation":
         raise ValueError("M2 comparison requires baseline validation artifacts")
     return _verify_known_metrics(artifacts, m2_metrics, source="M2")
@@ -417,7 +412,7 @@ def _fit_validation_temperature(
 def fit_detector(
     artifacts: PredictionArtifacts, config: Mapping[str, Any], *, temperature_scaling: bool = False
 ) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame]:
-    """Fit independent validation thresholds and return frozen config, rows and sweeps."""
+    """Chọn ngưỡng riêng trên validation cho từng cách tính điểm."""
     if artifacts.split != "validation":
         raise ValueError("Detector fitting requires validation artifacts")
     methods = config["scoring_methods"]
@@ -494,7 +489,7 @@ def fit_detector(
 def evaluate_detector(
     artifacts: PredictionArtifacts, frozen: Mapping[str, Any]
 ) -> tuple[dict[str, Any], pd.DataFrame]:
-    """Evaluate test artifacts with the validated frozen configuration, without fitting."""
+    """Đánh giá test bằng ngưỡng và temperature đã lưu từ validation."""
     if artifacts.split != "test":
         raise ValueError("Frozen test evaluation requires test artifacts")
     if frozen.get("schema_version") != 1 or frozen.get("selection") != _selection_protocol():
@@ -572,7 +567,7 @@ def evaluate_detector(
 
 
 def _save_result(path: Path, result: dict[str, Any] | pd.DataFrame) -> None:
-    """Write a complete result to a temporary file before replacing its destination."""
+    """Ghi qua file tạm để chỉ thay file đích khi kết quả đã ghi xong."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(
         dir=path.parent, mode="w", encoding="utf-8", newline="", delete=False
@@ -602,9 +597,12 @@ def _save_distilbert_reports(
 ) -> None:
     raw = metrics["detectors"]["msp"]["calibration"]
     fit = frozen["calibration_fit"]
+    status = "not_requested"
+    if fit is not None:
+        status = "success" if fit["success"] else "failed"
     calibration = {
         "model": artifacts.model, "checkpoint_sha256": artifacts.checkpoint_sha256,
-        "status": "not_requested" if fit is None else ("success" if fit["success"] else "failed"),
+        "status": status,
         "temperature": None, "fit_split": None, "n_fit": 0, "known_only": True,
         "optimization_success": None, "success": None, "nll_before": raw["nll"],
         "nll_after": None, "ece_before": raw["ece"], "ece_after": None,
@@ -633,8 +631,9 @@ def _save_distilbert_reports(
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    """Describe verification, validation fitting, and frozen test evaluation."""
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description="Fit OOD detectors on validation or evaluate their frozen parameters on test."
+    )
     parser.add_argument("--model", required=True, choices=("baseline", "distilbert"))
     parser.add_argument("--mode", required=True, choices=("verify", "fit", "evaluate"))
     parser.add_argument("--csv", type=Path, help="Upstream prediction CSV")
@@ -655,7 +654,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    """Verify the handoff, fit on validation, or evaluate frozen settings on test."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     verifying = args.mode == "verify"
@@ -707,7 +705,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     mapping_path = args.label_mapping or checkpoint.parent / "label_mapping.json"
     if baseline_validation:
         inputs.append(baseline_metrics_path)
-    if distilbert_validation:
+    elif distilbert_validation:
         inputs.extend((distilbert_metrics_path, history_path, mapping_path))
     if fitting:
         inputs.append(args.config or _DEFAULT_CONFIG)
@@ -737,7 +735,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             known_validation = verify_baseline_metrics(
                 artifacts, read_json_object(baseline_metrics_path)
             )
-        if distilbert_validation:
+        elif distilbert_validation:
             known_validation = _verify_known_metrics(
                 artifacts, read_json_object(distilbert_metrics_path), source="M4"
             )

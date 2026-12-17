@@ -514,10 +514,9 @@ def test_cli_writes_separate_validation_and_test_results(tmp_path, monkeypatch, 
     m2_metrics.write_text(json.dumps({"validation": reported}), encoding="utf-8")
     results = tmp_path / "results"
     monkeypatch.setattr(ood, "load_clinc150", lambda: None)
-    real_load = load_predictions
 
     def load_synthetic(csv, npz, metadata, *, model, split, **_):
-        return real_load(csv, npz, metadata, model=model, split=split, oos_label_id=OOS_ID)
+        return load_predictions(csv, npz, metadata, model=model, split=split, oos_label_id=OOS_ID)
 
     monkeypatch.setattr(ood, "load_predictions", load_synthetic)
 

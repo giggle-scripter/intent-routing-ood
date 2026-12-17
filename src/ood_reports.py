@@ -1,4 +1,4 @@
-"""Reporting helpers shared by the two OOD experiments."""
+"""Phần báo cáo dùng chung cho Logistic Regression và DistilBERT."""
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -12,7 +12,7 @@ OOD_FIGURES = (
 
 
 def select_best_method(detectors: Mapping[str, Any], preference: Sequence[str]) -> str:
-    """Rank fitted methods by validation OOD F1, known rejection, then preference order."""
+    """Ưu tiên OOD F1 cao, ít reject nhầm known, rồi đến thứ tự phương pháp."""
     ood_metrics = {name: entry["validation_metrics"]["ood"] for name, entry in detectors.items()}
     return max(
         (name for name in preference if name in ood_metrics),
@@ -27,7 +27,7 @@ def select_validation_errors(
     include_intent_errors: bool = False,
     limit: int = 5,
 ) -> pd.DataFrame:
-    """Select representative validation errors with a stable sample-ID tie break."""
+    """Lấy mẫu lỗi tiêu biểu, dùng sample_id để phá hòa khi điểm bằng nhau."""
     if limit < 1 or not predictions["split"].eq("validation").all():
         raise ValueError("Error analysis requires validation predictions and a positive limit")
     labels = source[["split", "sample_id", "text", "true_label_name", "predicted_label_name"]]
@@ -35,12 +35,13 @@ def select_validation_errors(
     rows = scored.merge(labels, on=["split", "sample_id"], how="left", validate="many_to_one")
     columns = [
         "split", "method", "sample_id", "text", "true_label_name", "predicted_label_name",
-        "raw_confidence", "ood_score", "threshold", "error_type",
+        "raw_confidence",
     ]
     rows["confidence"] = rows["raw_confidence"]
     if "calibrated_confidence" in rows:
-        columns.insert(7, "calibrated_confidence")
+        columns.append("calibrated_confidence")
         rows["confidence"] = rows["calibrated_confidence"].fillna(rows["raw_confidence"])
+    columns.extend(["ood_score", "threshold", "error_type"])
     examples = []
     for _, method_rows in rows.groupby("method", sort=True):
         is_ood = method_rows["is_ood"]
@@ -75,7 +76,6 @@ def save_detector_figures(
     method_titles: Mapping[str, str],
     confusion_methods: Sequence[str],
 ) -> None:
-    """Save common figures for all scored methods and the requested confusion matrices."""
     from matplotlib.figure import Figure
 
     from src.plot_ood import (

@@ -1,4 +1,4 @@
-"""Handoff checks and validation reports for DistilBERT OOD experiments."""
+"""Đối chiếu handoff M4 và phân tích validation của DistilBERT."""
 
 import re
 from collections.abc import Mapping
@@ -25,7 +25,7 @@ def verify_distilbert_handoff(
     label_mapping: Mapping[str, Any],
     known_validation: Mapping[str, float | int],
 ) -> dict[str, Any]:
-    """Check that the verified export agrees with M4's selected checkpoint and label order."""
+    """Đối chiếu thứ tự lớp và checkpoint thắng theo macro F1 trong lịch sử M4."""
     if artifacts.model != "distilbert" or artifacts.split != "validation":
         raise ValueError("M4 comparison requires DistilBERT validation artifacts")
     weights_hash = metadata.get("weights_sha256")
@@ -95,14 +95,15 @@ def summarize_confidence(
     known_validation: Mapping[str, float | int],
     raw_calibration: Mapping[str, float | None],
 ) -> dict[str, Any]:
-    """Describe exported top-label confidence for known and OOS validation groups."""
     frame = artifacts.frame
     confidence = artifacts.probabilities.max(axis=1)
     known = ~frame["is_ood"].to_numpy()
     correct = frame["true_label"].eq(frame["predicted_label"]).to_numpy()
     ood = confidence[~known]
-    percentiles = (25, 50, 75, 90, 95)
-    quantiles = np.percentile(ood, percentiles).tolist() if ood.size else [None] * len(percentiles)
+    percentiles = {"p25": 25, "median": 50, "p75": 75, "p90": 90, "p95": 95}
+    quantiles = [None] * len(percentiles)
+    if ood.size:
+        quantiles = np.percentile(ood, list(percentiles.values())).tolist()
     return {
         "known": {
             **known_validation, **raw_calibration,
@@ -112,22 +113,25 @@ def summarize_confidence(
         },
         "ood": {
             "n_samples": int(ood.size), "mean_confidence": _mean(ood),
-            **dict(zip(("p25", "median", "p75", "p90", "p95"), quantiles, strict=True)),
+            **dict(zip(percentiles, quantiles, strict=True)),
         },
     }
 
 
 def compare_msp_decisions(predictions: pd.DataFrame) -> pd.DataFrame:
-    """Compare binary validation decisions at the two fitted MSP thresholds."""
+    """So quyết định OOD trên cùng mẫu, với ngưỡng riêng của mỗi MSP."""
     keys = ["split", "sample_id", "is_ood"]
     values = ["ood_score", "threshold", "predicted_ood"]
     columns = keys + [f"{prefix}_{name}" for prefix in ("raw", "calibrated") for name in values]
     if not predictions["split"].eq("validation").all():
         raise ValueError("MSP decision comparison requires validation predictions")
-    calibrated = predictions.loc[predictions["method"].eq("temperature_scaled_msp"), keys + values]
+    decision_columns = keys + values
+    calibrated = predictions.loc[
+        predictions["method"].eq("temperature_scaled_msp"), decision_columns
+    ]
     if calibrated.empty:
         return pd.DataFrame(columns=columns + ["comparison"])
-    raw = predictions.loc[predictions["method"].eq("msp"), keys + values]
+    raw = predictions.loc[predictions["method"].eq("msp"), decision_columns]
     raw = raw.rename(columns={name: f"raw_{name}" for name in values})
     calibrated = calibrated.rename(columns={name: f"calibrated_{name}" for name in values})
     paired = raw.merge(calibrated, on=keys, how="outer", validate="one_to_one", indicator=True)
@@ -135,8 +139,10 @@ def compare_msp_decisions(predictions: pd.DataFrame) -> pd.DataFrame:
         raise ValueError("Raw and calibrated MSP must describe the same validation samples")
     raw_correct = paired["raw_predicted_ood"].eq(paired["is_ood"])
     calibrated_correct = paired["calibrated_predicted_ood"].eq(paired["is_ood"])
+    corrected = ~raw_correct & calibrated_correct
+    degraded = raw_correct & ~calibrated_correct
     paired["comparison"] = np.select(
-        [~raw_correct & calibrated_correct, raw_correct & ~calibrated_correct, raw_correct],
+        [corrected, degraded, raw_correct],
         MSP_DECISIONS[:3], default=MSP_DECISIONS[3],
     )
     return paired[columns + ["comparison"]].sort_values("sample_id", ignore_index=True)
@@ -151,7 +157,7 @@ def save_distilbert_figures(
     *,
     n_bins: int,
 ) -> None:
-    """Save shared OOD plots and known-label reliability and confidence diagnostics."""
+    """Reliability chỉ đo trên known, còn phân phối confidence có cả OOS."""
     from matplotlib.figure import Figure
 
     from src.plot_ood import plot_confidence_distribution, plot_reliability

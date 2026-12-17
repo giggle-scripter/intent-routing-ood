@@ -1,4 +1,4 @@
-"""Fit and apply scalar temperature scaling in the original label space."""
+"""Temperature scaling với ánh xạ ID nhãn gốc sang cột logits."""
 
 from operator import index
 from typing import TypedDict
@@ -55,14 +55,13 @@ def _log_softmax(
         or not np.isfinite(temperature) or temperature <= 0
     ):
         raise ValueError("temperature must be finite and positive")
-    # Shift first so high logits cannot overflow when divided by a small temperature.
+    # Trừ max của mỗi dòng trước khi chia để tránh overflow khi T nhỏ.
     with np.errstate(over="ignore"):
         shifted = (logits - logits.max(axis=1, keepdims=True)) / temperature
     return shifted - np.log(np.exp(shifted).sum(axis=1, keepdims=True))
 
 
 def apply_temperature(logits: ArrayLike, temperature: float) -> NDArray[np.float64]:
-    """Return calibrated probabilities without modifying the raw logits."""
     return np.exp(_log_softmax(_logit_matrix(logits), temperature))
 
 
@@ -72,7 +71,7 @@ def multiclass_nll(
     class_ids: ArrayLike,
     temperature: float = 1.0,
 ) -> float:
-    """Return mean negative log probability of the true original labels."""
+    """Tính NLL theo ID nhãn gốc thay vì dùng trực tiếp chỉ số cột."""
     array = _logit_matrix(logits)
     columns = _label_columns(true_labels, class_ids, array.shape)
     nll = float(-_log_softmax(array, temperature)[np.arange(len(array)), columns].mean())
@@ -87,7 +86,7 @@ def fit_temperature(
     class_ids: ArrayLike,
     bounds: tuple[float, float] = (0.05, 20.0),
 ) -> TemperatureFit:
-    """Minimize known-validation NLL in log-temperature space, including T=1."""
+    """Fit T bằng NLL của known validation và đối chiếu với T = 1."""
     array = _logit_matrix(logits)
     columns = _label_columns(true_labels, class_ids, array.shape)
     lower, upper = bounds
@@ -129,7 +128,7 @@ def expected_calibration_error(
     class_ids: ArrayLike,
     n_bins: int = 15,
 ) -> float:
-    """Compute top-label ECE with equal-width bins and confidence 1 in the last bin."""
+    """Tính top-label ECE với các bin bằng nhau, gồm confidence 1 ở bin cuối."""
     probs = np.asarray(probabilities)
     if (
         probs.ndim != 2 or probs.shape[0] == 0 or probs.shape[1] < 2
@@ -149,7 +148,7 @@ def expected_calibration_error(
 def reliability_bins(
     confidence: ArrayLike, correct: ArrayLike, n_bins: int = 15
 ) -> tuple[NDArray[np.intp], NDArray[np.float64], NDArray[np.float64]]:
-    """Return count, mean confidence, and accuracy for each non-empty confidence bin."""
+    """Trả số mẫu, confidence trung bình và accuracy cho các bin có mẫu."""
     values, hits = np.asarray(confidence, dtype=np.float64), np.asarray(correct)
     n_bins = index(n_bins)
     if n_bins < 1:
