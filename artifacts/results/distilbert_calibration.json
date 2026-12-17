@@ -1,0 +1,24 @@
+{
+  "model": "distilbert",
+  "checkpoint_sha256": "47d80cbe52b579631ff19b3ceceed1cb1f07126b679c3c0d4baaae6dd9ddbe3f",
+  "status": "success",
+  "temperature": 1.0969278981532782,
+  "fit_split": "validation",
+  "n_fit": 3000,
+  "known_only": true,
+  "optimization_success": true,
+  "success": true,
+  "nll_before": 0.18537725769339397,
+  "nll_after": 0.18211372552636457,
+  "ece_before": 0.015166662231087624,
+  "ece_after": 0.007914657073831917,
+  "ece_bins": 15,
+  "temperature_bounds": [
+    0.05,
+    20.0
+  ],
+  "log_tolerance": 1e-06,
+  "max_iterations": 500,
+  "message": "Solution found.",
+  "optimization_method": "bounded_log_temperature"
+}

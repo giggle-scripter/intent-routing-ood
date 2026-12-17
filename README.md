@@ -260,9 +260,14 @@ sample-level error CSV. The plots cover score distributions, ROC, precision-reca
 sweeps, and the MSP confusion matrix. The error CSV keeps up to five examples per group and
 scored method. Cases classified correctly but rejected also count toward known rejections.
 
-For DistilBERT validation, the shared evaluator still accepts the following command.
+### M3-C DistilBERT validation
+
+Verify the M4 handoff, then fit the raw detectors and temperature-scaled MSP on validation.
+The [M3-C guide](docs/distilbert_ood.md) covers the handoff, calibration comparison, outputs, and
+frozen test procedure.
 
 ```powershell
+& $python -m src.evaluate_ood --model distilbert --mode verify
 & $python -m src.evaluate_ood --model distilbert --mode fit --temperature-scaling
 ```
 
@@ -303,7 +308,6 @@ tests, and DistilBERT validation run are complete. The DistilBERT classifier use
 [DistilBERT documentation](docs/distilbert.md) for setup, inference, output contract, and
 evaluation guardrails.
 
-The shared OOD Core (M3-A) provides validation fitting and frozen test evaluation. Next, run the
-baseline and DistilBERT OOD validation experiments, then compare the models, conduct final error
-analysis, and integrate the inference/demo flow. Full test export remains gated until M3 has frozen
-OOD thresholds on validation.
+The shared OOD core (M3-A) and baseline validation results (M3-B) are available. Next, run
+DistilBERT OOD validation (M3-C), compare models, conduct final error analysis, and integrate the
+inference/demo flow. Full test export remains gated until M3 has frozen the validation settings.

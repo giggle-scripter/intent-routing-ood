@@ -1,4 +1,4 @@
-"""Fit and apply scalar temperature scaling in the original label space."""
+"""Temperature scaling với ánh xạ ID nhãn gốc sang cột logits."""
 
 from operator import index
 from typing import TypedDict
@@ -55,14 +55,13 @@ def _log_softmax(
         or not np.isfinite(temperature) or temperature <= 0
     ):
         raise ValueError("temperature must be finite and positive")
-    # Shift first so high logits cannot overflow when divided by a small temperature.
+    # Trừ max của mỗi dòng trước khi chia để tránh overflow khi T nhỏ.
     with np.errstate(over="ignore"):
         shifted = (logits - logits.max(axis=1, keepdims=True)) / temperature
     return shifted - np.log(np.exp(shifted).sum(axis=1, keepdims=True))
 
 
 def apply_temperature(logits: ArrayLike, temperature: float) -> NDArray[np.float64]:
-    """Return calibrated probabilities without modifying the raw logits."""
     return np.exp(_log_softmax(_logit_matrix(logits), temperature))
 
 
@@ -72,7 +71,7 @@ def multiclass_nll(
     class_ids: ArrayLike,
     temperature: float = 1.0,
 ) -> float:
-    """Return mean negative log probability of the true original labels."""
+    """Tính NLL theo ID nhãn gốc thay vì dùng trực tiếp chỉ số cột."""
     array = _logit_matrix(logits)
     columns = _label_columns(true_labels, class_ids, array.shape)
     nll = float(-_log_softmax(array, temperature)[np.arange(len(array)), columns].mean())
@@ -87,7 +86,7 @@ def fit_temperature(
     class_ids: ArrayLike,
     bounds: tuple[float, float] = (0.05, 20.0),
 ) -> TemperatureFit:
-    """Minimize known-validation NLL in log-temperature space, including T=1."""
+    """Fit T bằng NLL của known validation và đối chiếu với T = 1."""
     array = _logit_matrix(logits)
     columns = _label_columns(true_labels, class_ids, array.shape)
     lower, upper = bounds
@@ -129,7 +128,7 @@ def expected_calibration_error(
     class_ids: ArrayLike,
     n_bins: int = 15,
 ) -> float:
-    """Compute top-label ECE with equal-width bins and confidence 1 in the last bin."""
+    """Tính top-label ECE với các bin bằng nhau, gồm confidence 1 ở bin cuối."""
     probs = np.asarray(probabilities)
     if (
         probs.ndim != 2 or probs.shape[0] == 0 or probs.shape[1] < 2
@@ -138,13 +137,34 @@ def expected_calibration_error(
         or not np.allclose(probs.sum(axis=1, dtype=np.float64), 1, rtol=0, atol=1e-6)
     ):
         raise ValueError("ECE requires a finite, normalized (N, K) probability matrix")
+    columns = _label_columns(true_labels, class_ids, probs.shape)
+    predictions = probs.argmax(axis=1)
+    counts, confidence, accuracy = reliability_bins(
+        probs.max(axis=1), predictions == columns, n_bins
+    )
+    return float(np.average(np.abs(accuracy - confidence), weights=counts))
+
+
+def reliability_bins(
+    confidence: ArrayLike, correct: ArrayLike, n_bins: int = 15
+) -> tuple[NDArray[np.intp], NDArray[np.float64], NDArray[np.float64]]:
+    """Trả số mẫu, confidence trung bình và accuracy cho các bin có mẫu."""
+    values, hits = np.asarray(confidence, dtype=np.float64), np.asarray(correct)
     n_bins = index(n_bins)
     if n_bins < 1:
         raise ValueError("n_bins must be positive")
-    columns = _label_columns(true_labels, class_ids, probs.shape)
-    predictions = probs.argmax(axis=1)
-    confidence = probs.max(axis=1).astype(np.float64, copy=False)
-    bin_id = np.minimum((confidence * n_bins).astype(np.intp), n_bins - 1)
-    correct = np.bincount(bin_id, weights=predictions == columns, minlength=n_bins)
-    confidence_sum = np.bincount(bin_id, weights=confidence, minlength=n_bins)
-    return float(np.abs(correct - confidence_sum).sum() / len(probs))
+    if (
+        values.ndim != 1 or hits.shape != values.shape or hits.dtype.kind != "b"
+        or not np.isfinite(values).all() or (values < 0).any() or (values > 1).any()
+    ):
+        raise ValueError("Reliability bins require aligned confidence values and correctness flags")
+    bin_id = np.minimum((values * n_bins).astype(np.intp), n_bins - 1)
+    counts = np.bincount(bin_id, minlength=n_bins)
+    nonempty = counts > 0
+    confidence_sum = np.bincount(bin_id, weights=values, minlength=n_bins)
+    correct_sum = np.bincount(bin_id, weights=hits, minlength=n_bins)
+    return (
+        counts[nonempty],
+        confidence_sum[nonempty] / counts[nonempty],
+        correct_sum[nonempty] / counts[nonempty],
+    )
