@@ -15,6 +15,8 @@ from sklearn.metrics import (
     roc_curve,
 )
 
+from src.calibration import reliability_bins
+
 
 def _axes(ax: Axes | None) -> Axes:
     return plt.subplots()[1] if ax is None else ax
@@ -93,4 +95,46 @@ def plot_confusion_matrix(
     matrix = np.array([[counts["tn"], counts["fp"]], [counts["fn"], counts["tp"]]])
     ConfusionMatrixDisplay(matrix, display_labels=("Known", "OOD")).plot(ax=ax)
     ax.set_title(title)
+    return ax
+
+
+def plot_reliability(
+    raw: ArrayLike,
+    correct: ArrayLike,
+    calibrated: ArrayLike | None = None,
+    *,
+    n_bins: int = 15,
+    ax: Axes | None = None,
+) -> Axes:
+    """Plot top-label reliability for known examples using only non-empty bins."""
+    ax = _axes(ax)
+    ax.plot([0, 1], [0, 1], "--", color="gray", label="Perfect calibration")
+    for label, confidence in (("Raw", raw), ("Calibrated", calibrated)):
+        if confidence is not None:
+            _, mean, accuracy = reliability_bins(confidence, correct, n_bins)
+            ax.plot(mean, accuracy, marker="o", label=label)
+    ax.set(
+        xlim=(0, 1), ylim=(0, 1), xlabel="Mean top-label confidence", ylabel="Accuracy",
+        title=f"Known validation reliability ({n_bins} bins)",
+    )
+    ax.legend()
+    return ax
+
+
+def plot_confidence_distribution(
+    raw: ArrayLike,
+    calibrated: ArrayLike | None = None,
+    *,
+    title: str,
+    ax: Axes | None = None,
+) -> Axes:
+    """Compare raw and calibrated top-label confidence within one validation group."""
+    ax = _axes(ax)
+    for label, confidence in (("Raw", raw), ("Calibrated", calibrated)):
+        if confidence is not None and len(confidence):
+            values = np.asarray(confidence)
+            ax.hist(values, bins=np.linspace(0, 1, 21), weights=np.ones(len(values)) / len(values),
+                    alpha=0.5, label=label)
+    ax.set(title=title, xlabel="Top-label confidence", ylabel="Fraction within group")
+    ax.legend()
     return ax

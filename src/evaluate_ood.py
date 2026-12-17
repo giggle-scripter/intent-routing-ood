@@ -13,13 +13,6 @@ import yaml
 from numpy.typing import ArrayLike, NDArray
 from sklearn.metrics import average_precision_score, f1_score, roc_auc_score, roc_curve
 
-from src.baseline_ood import (
-    BASELINE_FIGURES,
-    BASELINE_METHODS,
-    save_baseline_figures,
-    select_best_baseline_method,
-    select_validation_errors,
-)
 from src.calibration import (
     apply_temperature,
     expected_calibration_error,
@@ -27,12 +20,22 @@ from src.calibration import (
     multiclass_nll,
 )
 from src.data import load_clinc150
+from src.distilbert_ood import (
+    DISTILBERT_CONFIDENCE_FIGURES,
+    DISTILBERT_METHODS,
+    MSP_DECISIONS,
+    compare_msp_decisions,
+    save_distilbert_figures,
+    summarize_confidence,
+    verify_distilbert_handoff,
+)
 from src.ood_artifacts import (
     PredictionArtifacts,
     load_predictions,
     read_json_object,
     validate_probabilities,
 )
+from src.ood_reports import OOD_FIGURES, select_best_method, select_validation_errors
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_CONFIG = _PROJECT_ROOT / "configs" / "ood.yaml"
@@ -323,6 +326,12 @@ def verify_baseline_metrics(
     """Compare known-validation classification metrics to the reported M2 results."""
     if artifacts.model != "baseline" or artifacts.split != "validation":
         raise ValueError("M2 comparison requires baseline validation artifacts")
+    return _verify_known_metrics(artifacts, m2_metrics, source="M2")
+
+
+def _verify_known_metrics(
+    artifacts: PredictionArtifacts, classifier_metrics: Mapping[str, Any], *, source: str
+) -> dict[str, float | int]:
     metrics, rows = _closed_reference(artifacts)
     routing = metrics["routing"]
     actual = {
@@ -330,36 +339,35 @@ def verify_baseline_metrics(
         "accuracy": routing["known_classification_accuracy"],
         "macro_f1": routing["known_classification_macro_f1"],
     }
-    expected = m2_metrics.get("validation")
+    expected = classifier_metrics.get("validation")
     if not isinstance(expected, dict) or expected.get("n_samples") != actual["n_samples"]:
-        raise ValueError("M2 metrics do not record the same known validation sample count")
+        raise ValueError(f"{source} metrics do not record the same known validation sample count")
     for metric in ("accuracy", "macro_f1"):
         reported = expected.get(metric)
         if (
             type(reported) not in (int, float) or actual[metric] is None
             or not np.isclose(actual[metric], reported, rtol=0, atol=1e-10)
         ):
-            raise ValueError(f"Known validation {metric} does not match the M2 metrics")
+            raise ValueError(f"Known validation {metric} does not match the {source} metrics")
     return actual
 
 
-def _calibration_metrics(
-    artifacts: PredictionArtifacts, calibrated: NDArray[np.float64], temperature: float, bins: int
+def _known_calibration_metrics(
+    artifacts: PredictionArtifacts,
+    probabilities: NDArray[np.float64],
+    temperature: float,
+    bins: int,
 ) -> dict[str, float | None]:
     known = ~artifacts.frame["is_ood"].to_numpy()
     if not known.any():
-        return dict.fromkeys(("nll_before", "nll_after", "ece_before", "ece_after"))
+        return {"nll": None, "ece": None}
     logits = artifacts.logits
     if logits is None:
         raise ValueError("Temperature scaling requires raw logits")
     labels, classes = artifacts.frame.loc[known, "true_label"], artifacts.class_ids
     return {
-        "nll_before": multiclass_nll(logits[known], labels, classes),
-        "nll_after": multiclass_nll(logits[known], labels, classes, temperature),
-        "ece_before": expected_calibration_error(
-            artifacts.probabilities[known], labels, classes, bins
-        ),
-        "ece_after": expected_calibration_error(calibrated[known], labels, classes, bins),
+        "nll": multiclass_nll(logits[known], labels, classes, temperature),
+        "ece": expected_calibration_error(probabilities[known], labels, classes, bins),
     }
 
 
@@ -368,10 +376,42 @@ def _calibrated_probabilities(
 ) -> NDArray[np.float64]:
     if artifacts.logits is None:
         raise ValueError("Temperature scaling requires raw logits")
-    probabilities = apply_temperature(artifacts.logits, temperature)
+    probabilities = validate_probabilities(apply_temperature(artifacts.logits, temperature))
     if not np.array_equal(probabilities.argmax(axis=1), artifacts.probabilities.argmax(axis=1)):
         raise ValueError("Temperature scaling changed a top-1 label; inspect raw score ties")
     return probabilities
+
+
+def _fit_validation_temperature(
+    artifacts: PredictionArtifacts,
+    config: Mapping[str, Any],
+    raw_calibration: Mapping[str, float | None],
+) -> tuple[dict[str, Any], NDArray[np.float64] | None, dict[str, float | None] | None]:
+    logits = artifacts.logits
+    if logits is None:
+        raise ValueError("Temperature scaling requires raw logits")
+    known = ~artifacts.frame["is_ood"].to_numpy()
+    bins = config["ece_bins"]
+    fit = dict(fit_temperature(
+        logits[known], artifacts.frame.loc[known, "true_label"], artifacts.class_ids,
+        bounds=tuple(config["temperature_bounds"]),
+    ))
+    fit.update({
+        "fit_split": "validation", "n_fit": int(known.sum()), "known_only": True,
+        "optimization_method": "bounded_log_temperature", "optimization_success": fit["success"],
+        "ece_bins": bins, "ece_before": raw_calibration["ece"], "ece_after": None,
+    })
+    if not fit["success"]:
+        return fit, None, None
+    temperature = fit["temperature"]
+    try:
+        calibrated = _calibrated_probabilities(artifacts, temperature)
+        after = _known_calibration_metrics(artifacts, calibrated, temperature, bins)
+    except ValueError as error:
+        fit.update(success=False, temperature=None, nll_after=None, message=str(error))
+        return fit, None, None
+    fit.update(nll_after=after["nll"], ece_after=after["ece"])
+    return fit, calibrated, after
 
 
 def fit_detector(
@@ -381,10 +421,11 @@ def fit_detector(
     if artifacts.split != "validation":
         raise ValueError("Detector fitting requires validation artifacts")
     methods = config["scoring_methods"]
-    if artifacts.model == "baseline" and (
-        set(methods) != set(BASELINE_METHODS) or temperature_scaling
-    ):
+    baseline = artifacts.model == "baseline"
+    if baseline and (set(methods) != set(_METHODS) or temperature_scaling):
         raise ValueError("Baseline fitting requires MSP, entropy, and margin without calibration")
+    if not baseline and artifacts.logits is None:
+        raise ValueError("DistilBERT fitting requires raw logits")
     detector_inputs = [
         (method, method, artifacts.probabilities, None) for method in methods
     ]
@@ -392,41 +433,40 @@ def fit_detector(
     calibration_config = config["calibration"]
     bins = calibration_config["ece_bins"]
     calibration_fit = None
-    if temperature_scaling:
-        if artifacts.logits is None:
-            raise ValueError("Temperature scaling requires raw logits")
-        known = ~artifacts.frame["is_ood"].to_numpy()
-        bounds = tuple(calibration_config["temperature_bounds"])
-        calibration_fit = dict(fit_temperature(
-            artifacts.logits[known], artifacts.frame.loc[known, "true_label"],
-            artifacts.class_ids, bounds=bounds,
-        ))
-        calibration_fit.update({
-            "fit_split": "validation", "n_fit": int(known.sum()),
-            "known_only": True, "ece_bins": bins,
-        })
-        temperature = calibration_fit["temperature"]
-        if calibration_fit["success"] and temperature is not None:
-            calibrated = _calibrated_probabilities(artifacts, temperature)
-            calibration_fit.update(_calibration_metrics(artifacts, calibrated, temperature, bins))
-            detector_inputs.append(("temperature_scaled_msp", "msp", calibrated, temperature))
+    raw_calibration = calibrated_metrics = None
+    if not baseline:
+        raw_calibration = _known_calibration_metrics(artifacts, artifacts.probabilities, 1.0, bins)
+        if temperature_scaling:
+            calibration_fit, calibrated, calibrated_metrics = _fit_validation_temperature(
+                artifacts, calibration_config, raw_calibration
+            )
+            if calibrated is not None:
+                detector_inputs.append((
+                    "temperature_scaled_msp", "msp", calibrated, calibration_fit["temperature"]
+                ))
 
-    detectors, predictions, sweeps = {}, [], []
-    if artifacts.model == "baseline":
-        closed_metrics, closed_rows = _closed_reference(artifacts)
-        detectors["closed"] = {
+    closed_metrics, closed_rows = _closed_reference(artifacts)
+    detectors = {
+        "closed": {
             "scoring_method": None,
             "threshold": None,
             "calibration": {"method": "none", "temperature": None},
             "candidate_count": 0,
             "validation_metrics": closed_metrics,
-        }
-        predictions.append(closed_rows.assign(method="closed"))
+        },
+    }
+    predictions, sweeps = [closed_rows.assign(method="closed")], []
     for name, method, probabilities, temperature in detector_inputs:
         scores = compute_ood_scores(probabilities, method)
         selected = select_threshold(scores, artifacts.frame["is_ood"], fpr_target=fpr_target)
         threshold = selected["threshold"]
         routing, rows = _routing_outputs(artifacts, probabilities, scores, threshold)
+        metrics = {"ood": selected["metrics"], "routing": routing}
+        if name == "msp" and raw_calibration is not None:
+            metrics["calibration"] = raw_calibration
+        if temperature is not None:
+            metrics["calibration"] = calibrated_metrics
+            rows["calibrated_confidence"] = probabilities.max(axis=1)
         detectors[name] = {
             "scoring_method": method, "threshold": threshold,
             "calibration": {
@@ -434,21 +474,21 @@ def fit_detector(
                 "temperature": temperature,
             },
             "candidate_count": selected["candidate_count"],
-            "validation_metrics": {"ood": selected["metrics"], "routing": routing},
+            "validation_metrics": metrics,
         }
-        if temperature is not None:
-            rows["calibrated_confidence"] = probabilities.max(axis=1)
         predictions.append(rows.assign(method=name))
         sweeps.append(selected["sweep"].assign(method=name))
+    preference = _METHODS if baseline else DISTILBERT_METHODS
     frozen = {
         **_identity(artifacts), "schema_version": 1, "selection": _selection_protocol(),
         "fpr_target": fpr_target, "ece_bins": bins, "calibration_fit": calibration_fit,
-        "detectors": detectors,
+        "detectors": detectors, "reference_method": "msp",
+        "best_validation_method": select_best_method(detectors, preference),
     }
-    if artifacts.model == "baseline":
-        frozen["reference_method"] = "msp"
-        frozen["best_validation_method"] = select_best_baseline_method(detectors)
-    return frozen, pd.concat(predictions, ignore_index=True), pd.concat(sweeps, ignore_index=True)
+    rows = pd.concat(predictions, ignore_index=True)
+    if not baseline and "calibrated_confidence" not in rows:
+        rows["calibrated_confidence"] = np.nan
+    return frozen, rows, pd.concat(sweeps, ignore_index=True)
 
 
 def evaluate_detector(
@@ -494,8 +534,13 @@ def evaluate_detector(
             if (
                 not isinstance(calibration_fit, dict) or calibration_fit.get("success") is not True
                 or temperature != calibration_fit.get("temperature")
+                or calibration_fit.get("fit_split") != "validation"
+                or calibration_fit.get("known_only") is not True
+                or calibration_fit.get("ece_bins") != bins
             ):
                 raise ValueError("Frozen detector temperature does not match the validation fit")
+            if name != "temperature_scaled_msp" or entry.get("scoring_method") != "msp":
+                raise ValueError("Frozen temperature scaling is supported for calibrated MSP only")
             probabilities = _calibrated_probabilities(artifacts, temperature)
         elif mode != "none" or temperature is not None:
             raise ValueError(f"Invalid frozen calibration for {name}")
@@ -507,9 +552,12 @@ def evaluate_detector(
             "ood": binary, "routing": routing,
         }
         if mode == "temperature_scaling":
-            metrics["calibration"] = _calibration_metrics(
-                artifacts, probabilities, temperature, bins
-            )
+            before = _known_calibration_metrics(artifacts, artifacts.probabilities, 1.0, bins)
+            after = _known_calibration_metrics(artifacts, probabilities, temperature, bins)
+            metrics["calibration"] = {
+                "nll_before": before["nll"], "nll_after": after["nll"],
+                "ece_before": before["ece"], "ece_after": after["ece"],
+            }
             rows["calibrated_confidence"] = probabilities.max(axis=1)
         summary[name] = {"threshold": entry["threshold"], **metrics}
         predictions.append(rows.assign(method=name))
@@ -517,7 +565,8 @@ def evaluate_detector(
         **_identity(artifacts), "split": "test", "fpr_target": fpr_target, "detectors": summary,
         **{
             field: frozen[field]
-            for field in ("reference_method", "best_validation_method") if field in frozen
+            for field in ("reference_method", "best_validation_method", "m4_selection")
+            if field in frozen
         },
     }, pd.concat(predictions, ignore_index=True)
 
@@ -541,6 +590,48 @@ def _save_result(path: Path, result: dict[str, Any] | pd.DataFrame) -> None:
         temporary_path.unlink(missing_ok=True)
 
 
+def _save_distilbert_reports(
+    artifacts: PredictionArtifacts,
+    predictions: pd.DataFrame,
+    sweep: pd.DataFrame,
+    frozen: Mapping[str, Any],
+    metrics: dict[str, Any],
+    figures_dir: Path,
+    calibration_path: Path,
+    comparison_path: Path,
+) -> None:
+    raw = metrics["detectors"]["msp"]["calibration"]
+    fit = frozen["calibration_fit"]
+    calibration = {
+        "model": artifacts.model, "checkpoint_sha256": artifacts.checkpoint_sha256,
+        "status": "not_requested" if fit is None else ("success" if fit["success"] else "failed"),
+        "temperature": None, "fit_split": None, "n_fit": 0, "known_only": True,
+        "optimization_success": None, "success": None, "nll_before": raw["nll"],
+        "nll_after": None, "ece_before": raw["ece"], "ece_after": None,
+        "ece_bins": frozen["ece_bins"],
+    }
+    if fit is not None:
+        calibration.update(fit)
+    comparison = compare_msp_decisions(predictions)
+    counts = comparison["comparison"].value_counts()
+    metrics["confidence_analysis"] = summarize_confidence(
+        artifacts, metrics["known_validation"], raw
+    )
+    metrics["calibration_ablation"] = {
+        "status": calibration["status"], "raw_method": "msp",
+        "calibrated_method": "temperature_scaled_msp",
+        "comparison": "Binary OOD decisions at independently fitted validation thresholds",
+        "decision_counts": None if comparison.empty else {
+            name: int(counts.get(name, 0)) for name in MSP_DECISIONS
+        },
+    }
+    save_distilbert_figures(
+        artifacts, predictions, sweep, frozen["detectors"], figures_dir, n_bins=frozen["ece_bins"]
+    )
+    _save_result(calibration_path, calibration)
+    _save_result(comparison_path, comparison)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     """Describe verification, validation fitting, and frozen test evaluation."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -551,8 +642,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--metadata", type=Path, help="Upstream experiment metadata JSON")
     parser.add_argument("--checkpoint", type=Path, help="Checkpoint file to hash without loading")
     parser.add_argument("--baseline-metrics", type=Path, help="M2 metrics JSON for validation")
+    parser.add_argument("--distilbert-metrics", type=Path, help="M4 metrics JSON for validation")
+    parser.add_argument("--training-history", type=Path, help="M4 training history JSON")
+    parser.add_argument("--label-mapping", type=Path, help="M4 model label mapping JSON")
     parser.add_argument("--output-dir", type=Path, default=_PROJECT_ROOT / "artifacts" / "results")
-    parser.add_argument("--figures-dir", type=Path, help="Directory for baseline validation plots")
+    parser.add_argument("--figures-dir", type=Path, help="Directory for validation plots")
     parser.add_argument("--config", type=Path, help="OOD YAML settings for validation fitting")
     parser.add_argument("--frozen-config", type=Path, help="Frozen detector JSON for evaluation")
     parser.add_argument("--temperature-scaling", action="store_true", help="Fit calibrated MSP")
@@ -568,18 +662,21 @@ def main(argv: Sequence[str] | None = None) -> None:
     fitting = args.mode == "fit"
     evaluating = args.mode == "evaluate"
     baseline_validation = args.model == "baseline" and not evaluating
+    distilbert_validation = args.model == "distilbert" and not evaluating
     if not evaluating and (args.frozen_config is not None or args.confirm_test_frozen):
         parser.error("--frozen-config and --confirm-test-frozen are only for evaluate")
     if evaluating and not args.confirm_test_frozen:
         parser.error("evaluate requires --confirm-test-frozen")
     if not fitting and (args.config or args.temperature_scaling):
         parser.error("--config and --temperature-scaling are only for fit")
-    if verifying and not baseline_validation:
-        parser.error("verify is only for baseline validation artifacts")
     if args.baseline_metrics is not None and not baseline_validation:
         parser.error("--baseline-metrics is only for baseline validation")
-    if args.figures_dir is not None and not (fitting and baseline_validation):
-        parser.error("--figures-dir is only for baseline fit")
+    if not distilbert_validation and (
+        args.distilbert_metrics or args.training_history or args.label_mapping
+    ):
+        parser.error("M4 handoff paths are only for DistilBERT validation")
+    if args.figures_dir is not None and not fitting:
+        parser.error("--figures-dir is only for fit")
     if args.temperature_scaling and args.model != "distilbert":
         parser.error("--temperature-scaling requires DistilBERT logits")
 
@@ -599,18 +696,26 @@ def main(argv: Sequence[str] | None = None) -> None:
     metrics_path = output / f"{prefix}_{split}_metrics.json"
     prediction_path = output / f"{prefix}_{split}_predictions.csv"
     sweep_path = output / f"{prefix}_threshold_sweep.csv"
-    error_path = output / "baseline_ood_validation_errors.csv"
+    error_path = output / f"{prefix}_validation_errors.csv"
+    calibration_path = output / "distilbert_calibration.json"
+    comparison_path = output / "distilbert_ood_validation_msp_comparison.csv"
     figures_dir = args.figures_dir or output.parent / "figures"
     outputs = [] if verifying else [metrics_path, prediction_path]
     baseline_metrics_path = args.baseline_metrics or source / "baseline_metrics.json"
+    distilbert_metrics_path = args.distilbert_metrics or source / "distilbert_metrics.json"
+    history_path = args.training_history or source / "distilbert_training_history.json"
+    mapping_path = args.label_mapping or checkpoint.parent / "label_mapping.json"
     if baseline_validation:
         inputs.append(baseline_metrics_path)
+    if distilbert_validation:
+        inputs.extend((distilbert_metrics_path, history_path, mapping_path))
     if fitting:
         inputs.append(args.config or _DEFAULT_CONFIG)
-        outputs.extend((sweep_path, frozen_path))
-        if baseline_validation:
-            outputs.append(error_path)
-            outputs.extend(figures_dir / f"baseline_ood_{name}.png" for name in BASELINE_FIGURES)
+        outputs.extend((sweep_path, frozen_path, error_path))
+        outputs.extend(figures_dir / f"{prefix}_{name}.png" for name in OOD_FIGURES)
+        if distilbert_validation:
+            outputs.extend((calibration_path, comparison_path))
+            outputs.extend(figures_dir / name for name in DISTILBERT_CONFIDENCE_FIGURES)
     elif evaluating:
         inputs.append(frozen_path)
     try:
@@ -632,6 +737,15 @@ def main(argv: Sequence[str] | None = None) -> None:
             known_validation = verify_baseline_metrics(
                 artifacts, read_json_object(baseline_metrics_path)
             )
+        if distilbert_validation:
+            known_validation = _verify_known_metrics(
+                artifacts, read_json_object(distilbert_metrics_path), source="M4"
+            )
+            m4_selection = verify_distilbert_handoff(
+                artifacts, read_json_object(metadata_path),
+                json.loads(history_path.read_text(encoding="utf-8")),
+                read_json_object(mapping_path), known_validation,
+            )
         if verifying:
             report = {
                 "checkpoint_sha256": artifacts.checkpoint_sha256,
@@ -639,6 +753,8 @@ def main(argv: Sequence[str] | None = None) -> None:
                 "class_count": len(artifacts.class_ids),
                 "known_validation": known_validation,
             }
+            if distilbert_validation:
+                report["m4_selection"] = m4_selection
             print(json.dumps(report, indent=2, allow_nan=False))
             return
         if fitting:
@@ -648,20 +764,28 @@ def main(argv: Sequence[str] | None = None) -> None:
             metrics = {
                 **_identity(artifacts), "split": split, "fpr_target": frozen["fpr_target"],
                 "calibration_fit": frozen["calibration_fit"],
+                "known_validation": known_validation,
+                "reference_method": frozen["reference_method"],
+                "best_validation_method": frozen["best_validation_method"],
                 "detectors": {
                     name: {"threshold": entry["threshold"], **entry["validation_metrics"]}
                     for name, entry in frozen["detectors"].items()
                 },
             }
             if baseline_validation:
-                metrics.update({
-                    "known_validation": known_validation,
-                    "reference_method": frozen["reference_method"],
-                    "best_validation_method": frozen["best_validation_method"],
-                })
-                errors = select_validation_errors(predictions, artifacts.frame)
+                from src.baseline_ood import save_baseline_figures
+
                 save_baseline_figures(predictions, sweep, frozen["detectors"], figures_dir)
-                _save_result(error_path, errors)
+            else:
+                frozen["m4_selection"] = metrics["m4_selection"] = m4_selection
+                _save_distilbert_reports(
+                    artifacts, predictions, sweep, frozen, metrics,
+                    figures_dir, calibration_path, comparison_path,
+                )
+            errors = select_validation_errors(
+                predictions, artifacts.frame, include_intent_errors=baseline_validation
+            )
+            _save_result(error_path, errors)
             _save_result(sweep_path, sweep)
         else:
             metrics, predictions = evaluate_detector(artifacts, frozen)

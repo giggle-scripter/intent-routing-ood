@@ -59,6 +59,13 @@ def test_ece_includes_confidence_one_and_ignores_empty_bins():
     ece = calibration.expected_calibration_error(probs, [9, 9, 9], [9, 4])
     assert ece == pytest.approx((2 * abs(0.5 - 1.0) + abs(1.0 - 0.6)) / 3)
 
+    counts, confidence, accuracy = calibration.reliability_bins(
+        [1.0, 1.0, 0.6], [True, False, True]
+    )
+    assert counts.tolist() == [1, 2]
+    np.testing.assert_allclose(confidence, [0.6, 1.0])
+    np.testing.assert_allclose(accuracy, [1.0, 0.5])
+
 
 def test_ece_rejects_non_normalized_probabilities():
     with pytest.raises(ValueError, match="normalized"):

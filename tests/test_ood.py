@@ -10,7 +10,14 @@ import pytest
 from src import evaluate_ood as ood
 from src.baseline_ood import select_best_baseline_method, select_validation_errors
 from src.calibration import apply_temperature
+from src.distilbert_ood import (
+    DISTILBERT_METHODS,
+    compare_msp_decisions,
+    summarize_confidence,
+    verify_distilbert_handoff,
+)
 from src.ood_artifacts import PREDICTION_COLUMNS, load_predictions
+from src.ood_reports import select_best_method
 
 OOS_ID = 27
 CLASS_IDS = np.array([9, 4])
@@ -374,26 +381,126 @@ def test_calibrated_workflow_fits_known_only_and_reuses_temperature(tmp_path, mo
     with pytest.raises(ValueError, match="requires validation"):
         ood.fit_detector(test, config, temperature_scaling=True)
     fit = Mock(wraps=ood.fit_temperature)
+    select = Mock(wraps=ood.select_threshold)
     monkeypatch.setattr(ood, "fit_temperature", fit)
+    monkeypatch.setattr(ood, "select_threshold", select)
+    original_logits, original_probs = validation.logits.copy(), validation.probabilities.copy()
     frozen, fitted, _ = ood.fit_detector(validation, config, temperature_scaling=True)
     fit.assert_called_once()
+    assert select.call_count == 4
     assert fit.call_args.args[0].shape == (2, 2)
     assert fit.call_args.args[1].tolist() == [4, 9]
+    assert fit.call_args.args[2].tolist() == [9, 4]
+    np.testing.assert_array_equal(validation.logits, original_logits)
+    np.testing.assert_array_equal(validation.probabilities, original_probs)
     assert frozen["calibration_fit"]["n_fit"] == 2
     assert frozen["calibration_fit"]["fit_split"] == "validation"
+    assert set(frozen["detectors"]) == {"closed", *DISTILBERT_METHODS}
     raw = fitted.loc[fitted["method"].eq("msp")]
     calibrated = fitted.loc[fitted["method"].eq("temperature_scaled_msp")]
     assert raw["predicted_label"].tolist() == calibrated["predicted_label"].tolist()
+    assert raw["raw_confidence"].tolist() == calibrated["raw_confidence"].tolist()
+    np.testing.assert_array_equal(select.call_args_list[0].args[0], raw["ood_score"])
+    np.testing.assert_array_equal(select.call_args_list[-1].args[0], calibrated["ood_score"])
+    path = tmp_path / "distilbert_frozen.json"
+    ood._save_result(path, frozen)
+    frozen = json.loads(path.read_text(encoding="utf-8"))
     fit.reset_mock()
+    select.reset_mock()
     summary, rows = ood.evaluate_detector(test, frozen)
     fit.assert_not_called()
+    select.assert_not_called()
     before = frozen["detectors"]["temperature_scaled_msp"]
-    assert summary["detectors"]["temperature_scaled_msp"]["threshold"] == before["threshold"]
+    tested = summary["detectors"]["temperature_scaled_msp"]
+    assert tested["threshold"] == before["threshold"]
     assert rows["calibrated_confidence"].notna().sum() == 4
+    calibrated_test = rows.loc[rows["method"].eq("temperature_scaled_msp")]
+    expected = apply_temperature(test.logits, before["calibration"]["temperature"]).max(axis=1)
+    np.testing.assert_allclose(calibrated_test["calibrated_confidence"], expected)
+    expected_rejected = 1 - expected >= before["threshold"]
+    assert calibrated_test["predicted_ood"].tolist() == expected_rejected.tolist()
+    assert set(tested["calibration"]) == {"nll_before", "nll_after", "ece_before", "ece_after"}
     tampered = json.loads(json.dumps(frozen))
     tampered["detectors"]["temperature_scaled_msp"]["calibration"]["temperature"] += 1
     with pytest.raises(ValueError, match="does not match the validation fit"):
         ood.evaluate_detector(test, tampered)
+
+
+def test_distilbert_requires_logits_in_export(tmp_path):
+    csv, npz, metadata = write_artifacts(tmp_path, model="distilbert")
+    with np.load(npz, allow_pickle=False) as original:
+        arrays = {name: original[name] for name in original.files if name != "logits"}
+    np.savez_compressed(npz, **arrays)
+    with pytest.raises(ValueError, match="missing raw logits"):
+        load_predictions(
+            csv, npz, metadata, model="distilbert", split="validation", oos_label_id=OOS_ID
+        )
+
+
+def test_failed_distilbert_calibration_keeps_uncalibrated_methods(tmp_path, monkeypatch):
+    validation = load_fixture(tmp_path, model="distilbert")
+    failure = {
+        "success": False, "temperature": None, "nll_before": 0.2, "nll_after": None,
+        "message": "fixture optimizer failure",
+    }
+    monkeypatch.setattr(ood, "fit_temperature", Mock(return_value=failure))
+    frozen, rows, sweep = ood.fit_detector(validation, ood.load_config(), temperature_scaling=True)
+    assert set(frozen["detectors"]) == {"closed", "msp", "entropy", "margin"}
+    assert set(sweep["method"]) == {"msp", "entropy", "margin"}
+    assert frozen["best_validation_method"] == "msp"
+    assert frozen["calibration_fit"]["optimization_success"] is False
+    assert frozen["calibration_fit"]["temperature"] is None
+    assert frozen["calibration_fit"]["ece_before"] is not None
+    assert frozen["calibration_fit"]["ece_after"] is None
+    assert rows["calibrated_confidence"].isna().all()
+    assert compare_msp_decisions(rows).empty
+
+
+def test_distilbert_method_selection_includes_calibrated_msp_last_on_ties():
+    detectors = {name: {"validation_metrics": {"ood": {
+        "ood_f1": 0.5, "known_rejection_rate": 0.1,
+    }}} for name in DISTILBERT_METHODS}
+    scaled = detectors["temperature_scaled_msp"]["validation_metrics"]["ood"]
+    assert select_best_method(detectors, DISTILBERT_METHODS) == "msp"
+    scaled["known_rejection_rate"] = 0.05
+    assert select_best_method(detectors, DISTILBERT_METHODS) == "temperature_scaled_msp"
+
+
+def test_compare_msp_decisions_uses_binary_ood_truth_and_pairs_sample_ids():
+    raw = pd.DataFrame({
+        "split": "validation", "sample_id": [0, 1, 2, 3], "is_ood": [True, False, True, False],
+        "method": "msp", "ood_score": [0.3, 0.3, 0.8, 0.7], "threshold": 0.5,
+        "predicted_ood": [False, False, True, True],
+    })
+    calibrated = raw.assign(
+        method="temperature_scaled_msp", ood_score=[0.7, 0.7, 0.8, 0.8], threshold=0.6,
+        predicted_ood=[True, True, True, True],
+    ).iloc[::-1]
+    paired = compare_msp_decisions(pd.concat([raw, calibrated]))
+    assert paired["sample_id"].tolist() == [0, 1, 2, 3]
+    assert paired["comparison"].tolist() == [
+        "corrected", "degraded", "unchanged_correct", "unchanged_incorrect",
+    ]
+    assert paired["raw_threshold"].eq(0.5).all()
+    assert paired["calibrated_threshold"].eq(0.6).all()
+    with pytest.raises(ValueError, match="same validation samples"):
+        compare_msp_decisions(pd.concat([raw, calibrated.iloc[1:]]))
+
+
+def test_confidence_summary_preserves_missing_conditional_statistics(tmp_path):
+    validation = load_fixture(tmp_path, model="distilbert")
+    artifacts = replace(
+        validation, frame=validation.frame.iloc[:2], probabilities=validation.probabilities[:2]
+    )
+    summary = summarize_confidence(
+        artifacts, {"n_samples": 2, "accuracy": 1.0, "macro_f1": 1.0}, {"nll": 0.2, "ece": 0.1}
+    )
+    assert summary["known"]["mean_confidence_incorrect"] is None
+    assert summary["known"]["mean_confidence_correct"] == summary["known"]["mean_confidence"]
+    assert summary["ood"] == {
+        "n_samples": 0, "mean_confidence": None, "p25": None, "median": None,
+        "p75": None, "p90": None, "p95": None,
+    }
 
 
 def test_cli_writes_separate_validation_and_test_results(tmp_path, monkeypatch, capsys):
@@ -457,6 +564,87 @@ def test_cli_writes_separate_validation_and_test_results(tmp_path, monkeypatch, 
     summary = json.loads((results / "baseline_ood_test_metrics.json").read_text("utf-8"))
     assert summary["split"] == "test"
     assert set(summary["detectors"]) == {"closed", "msp", "entropy", "margin"}
+
+
+def test_distilbert_cli_verifies_m4_and_writes_validation_reports(tmp_path, monkeypatch, capsys):
+    csv, npz, metadata_path = write_artifacts(tmp_path, model="distilbert")
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    mapping = {
+        "class_ids": [9, 4], "oos_label_id": OOS_ID,
+        "known_label_id_to_classifier_id": {"9": 0, "4": 1},
+        "classifier_id_to_label_id": {"0": 9, "1": 4},
+    }
+    metadata.update({
+        **mapping, "smoke": False, "selection_metric": "macro_f1", "n_val": 2,
+        "best_checkpoint_path": "artifacts\\models\\distilbert_checkpoints\\checkpoint-10",
+        "best_epoch": 2.0, "best_metric": 1.0,
+    })
+    history = [
+        {"global_step": 5, "epoch": 1.0, "eval_macro_f1": 0.7, "eval_accuracy": 0.75},
+        {"global_step": 10, "epoch": 2.0, "eval_macro_f1": 1.0, "eval_accuracy": 1.0},
+    ]
+    known = {"n_samples": 2, "accuracy": 1.0, "macro_f1": 1.0}
+    metrics_path, history_path, mapping_path = (
+        tmp_path / name for name in ("metrics.json", "history.json", "label_mapping.json")
+    )
+    for path, payload in (
+        (metadata_path, metadata), (metrics_path, {"validation": known}),
+        (mapping_path, mapping), (history_path, history),
+    ):
+        path.write_text(json.dumps(payload), encoding="utf-8")
+    checkpoint = tmp_path / "model.safetensors"
+    checkpoint.write_bytes(CHECKPOINT_CONTENT)
+    results = tmp_path / "results"
+
+    def load_synthetic(csv, npz, metadata, *, model, split, **_):
+        return load_predictions(csv, npz, metadata, model=model, split=split, oos_label_id=OOS_ID)
+
+    monkeypatch.setattr(ood, "load_clinc150", lambda: None)
+    monkeypatch.setattr(ood, "load_predictions", load_synthetic)
+    common = [
+        "--model", "distilbert", "--csv", str(csv), "--npz", str(npz),
+        "--metadata", str(metadata_path), "--checkpoint", str(checkpoint),
+        "--distilbert-metrics", str(metrics_path), "--training-history", str(history_path),
+        "--output-dir", str(results),
+    ]
+    ood.main([*common, "--mode", "verify"])
+    verification = json.loads(capsys.readouterr().out)
+    assert verification["known_validation"] == known
+    assert verification["m4_selection"]["best_step"] == 10
+    assert not results.exists()
+
+    artifacts = load_synthetic(csv, npz, metadata_path, model="distilbert", split="validation")
+    with pytest.raises(ValueError, match="label mapping"):
+        bad_mapping = {**mapping, "class_ids": [4, 9]}
+        verify_distilbert_handoff(artifacts, metadata, history, bad_mapping, known)
+    with pytest.raises(ValueError, match="best checkpoint"):
+        wrong_selection = {**metadata, "best_metric": 0.7}
+        verify_distilbert_handoff(artifacts, wrong_selection, history, mapping, known)
+
+    ood.main([*common, "--mode", "fit", "--temperature-scaling"])
+    frozen = json.loads((results / "distilbert_ood_config.json").read_text(encoding="utf-8"))
+    metrics = json.loads((results / "distilbert_ood_validation_metrics.json").read_text("utf-8"))
+    calibration = json.loads((results / "distilbert_calibration.json").read_text(encoding="utf-8"))
+    assert metrics["m4_selection"] == frozen["m4_selection"] == verification["m4_selection"]
+    assert frozen["reference_method"] == "msp"
+    assert set(metrics["detectors"]) == {"closed", *DISTILBERT_METHODS}
+    assert calibration["status"] == "success"
+    frozen_scaled = frozen["detectors"]["temperature_scaled_msp"]
+    assert calibration["temperature"] == frozen_scaled["calibration"]["temperature"]
+    assert calibration["n_fit"] == 2 and calibration["ece_bins"] == 15
+    assert metrics["confidence_analysis"]["known"]["mean_confidence_incorrect"] is None
+    assert sum(metrics["calibration_ablation"]["decision_counts"].values()) == 4
+    rows = pd.read_csv(results / "distilbert_ood_validation_predictions.csv")
+    assert len(rows) == 20 and rows["calibrated_confidence"].notna().sum() == 4
+    comparisons = pd.read_csv(results / "distilbert_ood_validation_msp_comparison.csv")
+    assert comparisons["sample_id"].tolist() == [0, 1, 2, 3]
+    assert (results / "distilbert_ood_threshold_sweep.csv").is_file()
+    assert (results / "distilbert_ood_validation_errors.csv").is_file()
+    assert {path.stem for path in (tmp_path / "figures").glob("*.png")} == {
+        "distilbert_ood_score_distribution", "distilbert_ood_roc_curve", "distilbert_ood_pr_curve",
+        "distilbert_ood_threshold_sweep", "distilbert_ood_confusion_matrix",
+        "distilbert_reliability_diagram", "distilbert_confidence_distribution",
+    }
 
 
 def test_cli_blocks_test_before_loading_data(monkeypatch):

@@ -138,13 +138,34 @@ def expected_calibration_error(
         or not np.allclose(probs.sum(axis=1, dtype=np.float64), 1, rtol=0, atol=1e-6)
     ):
         raise ValueError("ECE requires a finite, normalized (N, K) probability matrix")
+    columns = _label_columns(true_labels, class_ids, probs.shape)
+    predictions = probs.argmax(axis=1)
+    counts, confidence, accuracy = reliability_bins(
+        probs.max(axis=1), predictions == columns, n_bins
+    )
+    return float(np.average(np.abs(accuracy - confidence), weights=counts))
+
+
+def reliability_bins(
+    confidence: ArrayLike, correct: ArrayLike, n_bins: int = 15
+) -> tuple[NDArray[np.intp], NDArray[np.float64], NDArray[np.float64]]:
+    """Return count, mean confidence, and accuracy for each non-empty confidence bin."""
+    values, hits = np.asarray(confidence, dtype=np.float64), np.asarray(correct)
     n_bins = index(n_bins)
     if n_bins < 1:
         raise ValueError("n_bins must be positive")
-    columns = _label_columns(true_labels, class_ids, probs.shape)
-    predictions = probs.argmax(axis=1)
-    confidence = probs.max(axis=1).astype(np.float64, copy=False)
-    bin_id = np.minimum((confidence * n_bins).astype(np.intp), n_bins - 1)
-    correct = np.bincount(bin_id, weights=predictions == columns, minlength=n_bins)
-    confidence_sum = np.bincount(bin_id, weights=confidence, minlength=n_bins)
-    return float(np.abs(correct - confidence_sum).sum() / len(probs))
+    if (
+        values.ndim != 1 or hits.shape != values.shape or hits.dtype.kind != "b"
+        or not np.isfinite(values).all() or (values < 0).any() or (values > 1).any()
+    ):
+        raise ValueError("Reliability bins require aligned confidence values and correctness flags")
+    bin_id = np.minimum((values * n_bins).astype(np.intp), n_bins - 1)
+    counts = np.bincount(bin_id, minlength=n_bins)
+    nonempty = counts > 0
+    confidence_sum = np.bincount(bin_id, weights=values, minlength=n_bins)
+    correct_sum = np.bincount(bin_id, weights=hits, minlength=n_bins)
+    return (
+        counts[nonempty],
+        confidence_sum[nonempty] / counts[nonempty],
+        correct_sum[nonempty] / counts[nonempty],
+    )
