@@ -13,6 +13,13 @@ import yaml
 from numpy.typing import ArrayLike, NDArray
 from sklearn.metrics import average_precision_score, f1_score, roc_auc_score, roc_curve
 
+from src.baseline_ood import (
+    BASELINE_FIGURES,
+    BASELINE_METHODS,
+    save_baseline_figures,
+    select_best_baseline_method,
+    select_validation_errors,
+)
 from src.calibration import (
     apply_temperature,
     expected_calibration_error,
@@ -117,22 +124,31 @@ def evaluate_ood(
     values = _score_vector(scores)
     truth = _boolean_vector(is_ood, len(values), "is_ood")
     rejected = apply_threshold(values, threshold)
+    return _binary_metrics(truth, rejected, values, target)
+
+
+def _binary_metrics(
+    truth: NDArray[np.bool_],
+    rejected: NDArray[np.bool_],
+    scores: NDArray[np.float64] | None = None,
+    target: float = 0.95,
+) -> dict[str, int | float | None]:
     tp = int(np.count_nonzero(truth & rejected))
     tn = int(np.count_nonzero(~truth & ~rejected))
     fp = int(np.count_nonzero(~truth & rejected))
     fn = int(np.count_nonzero(truth & ~rejected))
     auroc = aupr_out = fpr_at_target = None
-    if tp + fn and tn + fp:
-        auroc = float(roc_auc_score(truth, values))
-        aupr_out = float(average_precision_score(truth, values))
-        fpr, tpr, _ = roc_curve(truth, values, drop_intermediate=False)
+    if scores is not None and tp + fn and tn + fp:
+        auroc = float(roc_auc_score(truth, scores))
+        aupr_out = float(average_precision_score(truth, scores))
+        fpr, tpr, _ = roc_curve(truth, scores, drop_intermediate=False)
         fpr_at_target = float(fpr[tpr >= target].min())
     return {
         "tp": tp, "tn": tn, "fp": fp, "fn": fn,
         "ood_precision": _ratio(tp, tp + fp),
         "ood_recall": _ratio(tp, tp + fn),
         "ood_f1": _ratio(2 * tp, 2 * tp + fp + fn),
-        "ood_accuracy": _ratio(tp + tn, len(values)),
+        "ood_accuracy": _ratio(tp + tn, len(truth)),
         "known_rejection_rate": _ratio(fp, tn + fp),
         "known_acceptance_rate": _ratio(tn, tn + fp),
         "ood_acceptance_rate": _ratio(fn, tp + fn),
@@ -271,11 +287,14 @@ def _identity(artifacts: PredictionArtifacts) -> dict[str, Any]:
 def _routing_outputs(
     artifacts: PredictionArtifacts,
     probabilities: NDArray[np.float64],
-    scores: NDArray[np.float64],
-    threshold: float,
+    scores: NDArray[np.float64] | None,
+    threshold: float | None,
 ) -> tuple[dict[str, Any], pd.DataFrame]:
     frame = artifacts.frame
-    rejected = apply_threshold(scores, threshold)
+    if scores is None:
+        rejected = np.zeros(len(frame), dtype=bool)
+    else:
+        rejected = apply_threshold(scores, threshold)
     predictions = artifacts.class_ids[probabilities.argmax(axis=1)]
     routing = evaluate_routing(
         frame["true_label"], predictions, rejected, artifacts.oos_label_id, artifacts.class_ids
@@ -284,11 +303,44 @@ def _routing_outputs(
     rows = frame[["split", "sample_id", "true_label", "is_ood"]].copy()
     rows["predicted_label"] = predictions
     rows["raw_confidence"] = frame["confidence"]
-    rows["ood_score"] = scores
-    rows["threshold"] = threshold
+    rows["ood_score"] = np.nan if scores is None else scores
+    rows["threshold"] = np.nan if threshold is None else threshold
     rows["predicted_ood"] = rejected
     rows["final_label"] = final_labels
     return routing, rows
+
+
+def _closed_reference(artifacts: PredictionArtifacts) -> tuple[dict[str, Any], pd.DataFrame]:
+    """Measure the accept-all reference, which has no ranking score or threshold."""
+    routing, rows = _routing_outputs(artifacts, artifacts.probabilities, None, None)
+    binary = _binary_metrics(rows["is_ood"].to_numpy(), rows["predicted_ood"].to_numpy())
+    return {"ood": binary, "routing": routing}, rows
+
+
+def verify_baseline_metrics(
+    artifacts: PredictionArtifacts, m2_metrics: Mapping[str, Any]
+) -> dict[str, float | int]:
+    """Compare known-validation classification metrics to the reported M2 results."""
+    if artifacts.model != "baseline" or artifacts.split != "validation":
+        raise ValueError("M2 comparison requires baseline validation artifacts")
+    metrics, rows = _closed_reference(artifacts)
+    routing = metrics["routing"]
+    actual = {
+        "n_samples": int((~rows["is_ood"]).sum()),
+        "accuracy": routing["known_classification_accuracy"],
+        "macro_f1": routing["known_classification_macro_f1"],
+    }
+    expected = m2_metrics.get("validation")
+    if not isinstance(expected, dict) or expected.get("n_samples") != actual["n_samples"]:
+        raise ValueError("M2 metrics do not record the same known validation sample count")
+    for metric in ("accuracy", "macro_f1"):
+        reported = expected.get(metric)
+        if (
+            type(reported) not in (int, float) or actual[metric] is None
+            or not np.isclose(actual[metric], reported, rtol=0, atol=1e-10)
+        ):
+            raise ValueError(f"Known validation {metric} does not match the M2 metrics")
+    return actual
 
 
 def _calibration_metrics(
@@ -328,8 +380,13 @@ def fit_detector(
     """Fit independent validation thresholds and return frozen config, rows and sweeps."""
     if artifacts.split != "validation":
         raise ValueError("Detector fitting requires validation artifacts")
+    methods = config["scoring_methods"]
+    if artifacts.model == "baseline" and (
+        set(methods) != set(BASELINE_METHODS) or temperature_scaling
+    ):
+        raise ValueError("Baseline fitting requires MSP, entropy, and margin without calibration")
     detector_inputs = [
-        (method, method, artifacts.probabilities, None) for method in config["scoring_methods"]
+        (method, method, artifacts.probabilities, None) for method in methods
     ]
     fpr_target = config["fpr_target"]
     calibration_config = config["calibration"]
@@ -355,6 +412,16 @@ def fit_detector(
             detector_inputs.append(("temperature_scaled_msp", "msp", calibrated, temperature))
 
     detectors, predictions, sweeps = {}, [], []
+    if artifacts.model == "baseline":
+        closed_metrics, closed_rows = _closed_reference(artifacts)
+        detectors["closed"] = {
+            "scoring_method": None,
+            "threshold": None,
+            "calibration": {"method": "none", "temperature": None},
+            "candidate_count": 0,
+            "validation_metrics": closed_metrics,
+        }
+        predictions.append(closed_rows.assign(method="closed"))
     for name, method, probabilities, temperature in detector_inputs:
         scores = compute_ood_scores(probabilities, method)
         selected = select_threshold(scores, artifacts.frame["is_ood"], fpr_target=fpr_target)
@@ -378,6 +445,9 @@ def fit_detector(
         "fpr_target": fpr_target, "ece_bins": bins, "calibration_fit": calibration_fit,
         "detectors": detectors,
     }
+    if artifacts.model == "baseline":
+        frozen["reference_method"] = "msp"
+        frozen["best_validation_method"] = select_best_baseline_method(detectors)
     return frozen, pd.concat(predictions, ignore_index=True), pd.concat(sweeps, ignore_index=True)
 
 
@@ -407,6 +477,16 @@ def evaluate_detector(
             raise ValueError(f"Invalid frozen detector: {name}")
         calibration = entry["calibration"]
         temperature, mode = calibration.get("temperature"), calibration.get("method")
+        if name == "closed":
+            if (
+                mode != "none" or temperature is not None
+                or entry.get("scoring_method") is not None or entry.get("threshold") is not None
+            ):
+                raise ValueError("Frozen closed reference must accept all samples")
+            metrics, rows = _closed_reference(artifacts)
+            summary[name] = {"threshold": None, **metrics}
+            predictions.append(rows.assign(method=name))
+            continue
         probabilities = artifacts.probabilities
         if mode == "temperature_scaling":
             if artifacts.logits is None or type(temperature) not in (float, int):
@@ -435,6 +515,10 @@ def evaluate_detector(
         predictions.append(rows.assign(method=name))
     return {
         **_identity(artifacts), "split": "test", "fpr_target": fpr_target, "detectors": summary,
+        **{
+            field: frozen[field]
+            for field in ("reference_method", "best_validation_method") if field in frozen
+        },
     }, pd.concat(predictions, ignore_index=True)
 
 
@@ -458,15 +542,17 @@ def _save_result(path: Path, result: dict[str, Any] | pd.DataFrame) -> None:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    """Describe the two independent artifact-only CLI operations."""
+    """Describe verification, validation fitting, and frozen test evaluation."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, choices=("baseline", "distilbert"))
-    parser.add_argument("--mode", required=True, choices=("fit", "evaluate"))
+    parser.add_argument("--mode", required=True, choices=("verify", "fit", "evaluate"))
     parser.add_argument("--csv", type=Path, help="Upstream prediction CSV")
     parser.add_argument("--npz", type=Path, help="Upstream probability/logit NPZ")
     parser.add_argument("--metadata", type=Path, help="Upstream experiment metadata JSON")
     parser.add_argument("--checkpoint", type=Path, help="Checkpoint file to hash without loading")
+    parser.add_argument("--baseline-metrics", type=Path, help="M2 metrics JSON for validation")
     parser.add_argument("--output-dir", type=Path, default=_PROJECT_ROOT / "artifacts" / "results")
+    parser.add_argument("--figures-dir", type=Path, help="Directory for baseline validation plots")
     parser.add_argument("--config", type=Path, help="OOD YAML settings for validation fitting")
     parser.add_argument("--frozen-config", type=Path, help="Frozen detector JSON for evaluation")
     parser.add_argument("--temperature-scaling", action="store_true", help="Fit calibrated MSP")
@@ -475,18 +561,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> None:
-    """Fit or evaluate using the shared CLINC150 loader and upstream artifacts."""
+    """Verify the handoff, fit on validation, or evaluate frozen settings on test."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    verifying = args.mode == "verify"
     fitting = args.mode == "fit"
-    if fitting and (args.frozen_config is not None or args.confirm_test_frozen):
+    evaluating = args.mode == "evaluate"
+    baseline_validation = args.model == "baseline" and not evaluating
+    if not evaluating and (args.frozen_config is not None or args.confirm_test_frozen):
         parser.error("--frozen-config and --confirm-test-frozen are only for evaluate")
-    if not fitting and (not args.confirm_test_frozen or args.config or args.temperature_scaling):
-        parser.error("evaluate requires --confirm-test-frozen and uses only frozen settings")
+    if evaluating and not args.confirm_test_frozen:
+        parser.error("evaluate requires --confirm-test-frozen")
+    if not fitting and (args.config or args.temperature_scaling):
+        parser.error("--config and --temperature-scaling are only for fit")
+    if verifying and not baseline_validation:
+        parser.error("verify is only for baseline validation artifacts")
+    if args.baseline_metrics is not None and not baseline_validation:
+        parser.error("--baseline-metrics is only for baseline validation")
+    if args.figures_dir is not None and not (fitting and baseline_validation):
+        parser.error("--figures-dir is only for baseline fit")
     if args.temperature_scaling and args.model != "distilbert":
         parser.error("--temperature-scaling requires DistilBERT logits")
 
-    split, split_tag = ("validation", "val") if fitting else ("test", "test")
+    split, split_tag = ("test", "test") if evaluating else ("validation", "val")
     model, output = args.model, args.output_dir
     source = _PROJECT_ROOT / "artifacts" / "results"
     models = _PROJECT_ROOT / "artifacts" / "models"
@@ -502,11 +599,19 @@ def main(argv: Sequence[str] | None = None) -> None:
     metrics_path = output / f"{prefix}_{split}_metrics.json"
     prediction_path = output / f"{prefix}_{split}_predictions.csv"
     sweep_path = output / f"{prefix}_threshold_sweep.csv"
-    outputs = [metrics_path, prediction_path]
+    error_path = output / "baseline_ood_validation_errors.csv"
+    figures_dir = args.figures_dir or output.parent / "figures"
+    outputs = [] if verifying else [metrics_path, prediction_path]
+    baseline_metrics_path = args.baseline_metrics or source / "baseline_metrics.json"
+    if baseline_validation:
+        inputs.append(baseline_metrics_path)
     if fitting:
         inputs.append(args.config or _DEFAULT_CONFIG)
         outputs.extend((sweep_path, frozen_path))
-    else:
+        if baseline_validation:
+            outputs.append(error_path)
+            outputs.extend(figures_dir / f"baseline_ood_{name}.png" for name in BASELINE_FIGURES)
+    elif evaluating:
         inputs.append(frozen_path)
     try:
         input_paths = {path.resolve() for path in inputs}
@@ -517,12 +622,25 @@ def main(argv: Sequence[str] | None = None) -> None:
                 raise FileNotFoundError(f"Missing input: {path}")
         if fitting:
             config = load_config(args.config or _DEFAULT_CONFIG)
-        else:
+        elif evaluating:
             frozen = read_json_object(frozen_path)
         artifacts = load_predictions(
             csv_path, npz_path, metadata_path, model=model, split=split,
             official_data=load_clinc150(), checkpoint_path=checkpoint,
         )
+        if baseline_validation:
+            known_validation = verify_baseline_metrics(
+                artifacts, read_json_object(baseline_metrics_path)
+            )
+        if verifying:
+            report = {
+                "checkpoint_sha256": artifacts.checkpoint_sha256,
+                "validation_rows": len(artifacts.frame),
+                "class_count": len(artifacts.class_ids),
+                "known_validation": known_validation,
+            }
+            print(json.dumps(report, indent=2, allow_nan=False))
+            return
         if fitting:
             frozen, predictions, sweep = fit_detector(
                 artifacts, config, temperature_scaling=args.temperature_scaling
@@ -535,6 +653,15 @@ def main(argv: Sequence[str] | None = None) -> None:
                     for name, entry in frozen["detectors"].items()
                 },
             }
+            if baseline_validation:
+                metrics.update({
+                    "known_validation": known_validation,
+                    "reference_method": frozen["reference_method"],
+                    "best_validation_method": frozen["best_validation_method"],
+                })
+                errors = select_validation_errors(predictions, artifacts.frame)
+                save_baseline_figures(predictions, sweep, frozen["detectors"], figures_dir)
+                _save_result(error_path, errors)
             _save_result(sweep_path, sweep)
         else:
             metrics, predictions = evaluate_detector(artifacts, frozen)
