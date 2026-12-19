@@ -54,6 +54,10 @@ def msp_score(probabilities: ArrayLike) -> NDArray[np.float64]:
 
 
 def entropy_score(probabilities: ArrayLike) -> NDArray[np.float64]:
+    """Chia entropy cho log(số lớp) để đưa điểm về [0, 1].
+
+    Xác suất bằng 0 đóng góp 0 vào tổng, nên chỉ lấy log ở các cột có xác suất dương.
+    """
     probs = validate_probabilities(probabilities)
     log_probs = np.zeros_like(probs)
     np.log(probs, out=log_probs, where=probs > 0)
@@ -160,7 +164,10 @@ def _binary_metrics(
 def select_threshold(
     scores: ArrayLike, is_ood: ArrayLike, *, fpr_target: float = 0.95
 ) -> dict[str, Any]:
-    """Chọn ngưỡng có OOD F1 cao nhất, rồi ưu tiên ít reject nhầm known."""
+    """Ưu tiên OOD F1 cao, tỷ lệ từ chối nhầm known thấp, rồi đến ngưỡng lớn hơn.
+
+    Ngưỡng ngay trên điểm lớn nhất biểu diễn trường hợp chấp nhận tất cả.
+    """
     values = _score_vector(scores)
     truth = _boolean_vector(is_ood, len(values), "is_ood")
     n_ood = int(truth.sum())
