@@ -123,6 +123,27 @@ D-Entropy được chọn trên validation. D-Margin bắt thêm 93 mẫu OOD tr
 
 Tạo lại bảng 9 cấu hình và các hình từ JSON M3 đã lưu bằng `python -m src.final_evaluation`. [Bảng kết quả M5](artifacts/results/final_comparison.csv)
 
+## Demo inference (M6)
+
+Chạy từ thư mục gốc với Python 3.13 và dependencies phù hợp. Inference dùng checkpoint và frozen config đã bàn giao. Các file kết quả `*_ood_full_matrix_metrics.json` là snapshot M3 dùng cho M5.
+
+| Model | Artifact cần có |
+| --- | --- |
+| B-MSP | `artifacts/models/baseline.joblib`, `artifacts/results/baseline_ood_config.json` và `artifacts/models/distilbert/label_mapping.json` |
+| D-Entropy (mặc định) | `artifacts/results/distilbert_ood_config.json` và thư mục `artifacts/models/distilbert/` chứa weights, config, tokenizer và label mapping |
+
+Baseline dùng chung tên intent từ handoff M4. Môi trường load checkpoint M2 dùng scikit-learn `1.10.0`. D-Entropy dùng môi trường có dependencies trong `requirements-deep.txt`. Với checkpoint local, có thể bật `HF_HUB_OFFLINE=1`. Demo chạy trực tiếp từ các artifact trên, không cần huấn luyện lại, tải CLINC150 hay chạy lại official evaluation.
+
+```powershell
+python -m src.predict --model baseline --text "What is my account balance?"
+python -m src.predict --model distilbert --text "Set an alarm for 7 AM."
+python -m src.predict --model distilbert
+```
+
+Khi bỏ `--text`, nhập mỗi dòng một truy vấn và bấm Ctrl+C hoặc gửi EOF để thoát. Output JSON có `intent` (quyết định cuối), `top_intent` và `confidence` (dự đoán top-1), cùng `ood_score`, `threshold` và `is_ood`. Khi `ood_score >= threshold`, `intent` là `oos` và vẫn giữ thông tin top-1.
+
+Chạy bộ kiểm thử inference offline với `python -m pytest -q tests/test_predict.py`.
+
 ## Cấu trúc dự án
 
 | Thư mục | Nội dung |
