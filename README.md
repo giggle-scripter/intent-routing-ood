@@ -32,7 +32,7 @@ python3.13 -m venv .venv
 source .venv/bin/activate
 ```
 
-Sau khi kích hoạt môi trường, cài dependencies và chạy kiểm tra offline của repo.
+Sau khi kích hoạt `.venv`, cài dependencies và chạy kiểm tra offline của repo. `requirements.txt` cố định scikit-learn ở phiên bản `1.10.0` để nạp được checkpoint B-MSP từ M2.
 
 ```bash
 python -m pip install -r requirements.txt
@@ -47,7 +47,7 @@ python -m pytest -q -rs
 
 ### TF-IDF + Logistic Regression
 
-Dùng các lệnh sau khi cần huấn luyện baseline hoặc export lại từ checkpoint có sẵn. `export` ghi dự đoán của split được yêu cầu. Nếu dùng checkpoint M2 gốc, hãy export bằng môi trường tương thích đã lưu trong `baseline_metadata.json` (scikit-learn `1.10.0`).
+Dùng các lệnh sau khi cần huấn luyện baseline hoặc export lại từ checkpoint có sẵn. `export` ghi dự đoán của split được yêu cầu. Với checkpoint M2 gốc, dùng `.venv` đã cài `requirements.txt` để khớp phiên bản scikit-learn trong `baseline_metadata.json`.
 
 ```bash
 python -m src.train_baseline --mode train
@@ -90,7 +90,7 @@ Chạy `fit` của từng model sau khi `verify` tương ứng thành công. L�
 
 Dùng đủ 5.500 mẫu CSV/NPZ test từ checkpoint đã khóa. Baseline cần metadata có bản ghi export test. DistilBERT cần CSV/NPZ từ handoff đáng tin cậy cùng checkpoint. Việc kiểm tra hash checkpoint và schema giúp xác minh đầu vào, còn nguồn phát sinh NPZ DistilBERT dựa trên handoff. [Hướng dẫn xuất test DistilBERT](docs/distilbert_ood.md#full-test-after-freezing)
 
-Nếu thiếu export baseline, đối chiếu SHA-256 của checkpoint với frozen config, rồi chạy lệnh sau bằng môi trường M2. Lệnh ghi bản ghi test vào metadata baseline.
+Nếu thiếu export baseline, đối chiếu SHA-256 của checkpoint với frozen config, rồi chạy lệnh sau trong `.venv` với scikit-learn `1.10.0`. Lệnh ghi bản ghi test vào metadata baseline.
 
 ```bash
 python -m src.train_baseline --mode export --split test --confirm-test-frozen
@@ -125,14 +125,20 @@ Tạo lại bảng 9 cấu hình và các hình từ JSON M3 đã lưu bằng `p
 
 ## Demo inference (M6)
 
-Chạy từ thư mục gốc với Python 3.13 và dependencies phù hợp. Inference dùng checkpoint và frozen config đã bàn giao. Các file kết quả `*_ood_full_matrix_metrics.json` là snapshot M3 dùng cho M5.
+Chạy cả B-MSP và D-Entropy từ thư mục gốc bằng **cùng một `.venv` Python 3.13**. Kích hoạt môi trường theo mục cài đặt, rồi cài dependencies vào chính môi trường đó. Các lệnh sau dùng cho CPU. Nếu dùng CUDA, chọn bản PyTorch theo [hướng dẫn CPU/CUDA](docs/distilbert.md#deep-learning-setup).
+
+```powershell
+python -m pip install -r requirements.txt
+python -m pip install -r requirements-deep.txt
+python -m pip check
+```
 
 | Model | Artifact cần có |
 | --- | --- |
 | B-MSP | `artifacts/models/baseline.joblib`, `artifacts/results/baseline_ood_config.json` và `artifacts/models/distilbert/label_mapping.json` |
 | D-Entropy (mặc định) | `artifacts/results/distilbert_ood_config.json` và thư mục `artifacts/models/distilbert/` chứa weights, config, tokenizer và label mapping |
 
-Baseline dùng chung tên intent từ handoff M4. Môi trường load checkpoint M2 dùng scikit-learn `1.10.0`. D-Entropy dùng môi trường có dependencies trong `requirements-deep.txt`. Với checkpoint local, có thể bật `HF_HUB_OFFLINE=1`. Demo chạy trực tiếp từ các artifact trên, không cần huấn luyện lại, tải CLINC150 hay chạy lại official evaluation.
+Baseline dùng chung tên intent từ handoff M4. Cả hai model dùng checkpoint local và frozen config đã bàn giao. Khi chạy offline, có thể bật `HF_HUB_OFFLINE=1`. Demo dùng trực tiếp các artifact trên, không cần huấn luyện lại, tải CLINC150 hay chạy lại official evaluation. Các file `*_ood_full_matrix_metrics.json` là snapshot M3 dùng cho M5.
 
 ```powershell
 python -m src.predict --model baseline --text "What is my account balance?"
