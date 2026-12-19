@@ -25,6 +25,10 @@ _MARGIN_COLOR = "#b45309"
 
 
 def comparison_rows(results_dir: Path) -> list[dict]:
+    """Kiểm tra metrics validation/test với frozen config rồi ghép thành chín dòng M5.
+
+    Dùng lại metrics đã lưu và lựa chọn detector từ validation.
+    """
     rows = []
     test_dataset = None
     for model, classifier, prefix, methods, selected in (

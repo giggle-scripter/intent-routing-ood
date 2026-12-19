@@ -86,7 +86,10 @@ def fit_temperature(
     class_ids: ArrayLike,
     bounds: tuple[float, float] = (0.05, 20.0),
 ) -> TemperatureFit:
-    """Fit T bằng NLL của known validation và đối chiếu với T = 1."""
+    """Tối ưu log(T) trên known validation để T luôn dương khi đổi lại bằng exp.
+
+    So NLL với mốc T = 1 và giữ giá trị T cho NLL thấp hơn.
+    """
     array = _logit_matrix(logits)
     columns = _label_columns(true_labels, class_ids, array.shape)
     lower, upper = bounds

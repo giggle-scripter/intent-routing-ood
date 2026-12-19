@@ -133,6 +133,10 @@ def _verify_export_record(
     npz_path: str | Path,
     official: bool,
 ) -> None:
+    """Đối chiếu bản ghi export theo split với các artifact đầu vào.
+
+    Baseline chính thức bắt buộc có bản ghi này. Với DistilBERT, kiểm tra nếu bản ghi có sẵn.
+    """
     exports = metadata.get("exports")
     if exports is None and not (official and artifacts.model == "baseline"):
         return
